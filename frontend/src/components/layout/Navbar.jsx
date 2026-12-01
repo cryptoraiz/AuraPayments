@@ -14,7 +14,7 @@ export default function Navbar() {
   const { connect, connectors } = useConnect()
   const { disconnect } = useDisconnect()
   const { count: notificationCount } = useInvoiceNotifications()
-  const { chainId, isMainnet, isTestnet, networkName, setWindowChainId, setNetworkMode, toggleNetworkMode, isWalletAligned } = useActiveArcChain()
+  const { chainId, isMainnet, isTestnet, allowTestnet, networkName, setWindowChainId, setNetworkMode, toggleNetworkMode, isWalletAligned } = useActiveArcChain()
   const { switchChain, switchChainAsync } = useSwitchChain()
   const queryClient = useQueryClient()
   const [showWalletModal, setShowWalletModal] = useState(false)
@@ -42,8 +42,12 @@ export default function Navbar() {
     connect({ connector })
   }
 
-  // Toggle between Arc Mainnet and Arc Testnet, or align wallet if misaligned
+  // Toggle between Arc Mainnet and Arc Testnet (only when ?testnet=1 unlocked), or align wallet to Arc Mainnet
   const handleToggleNetwork = async () => {
+    if (!allowTestnet && (!isConnected || isWalletAligned)) {
+      return
+    }
+
     if (!isConnected) {
       toggleNetworkMode()
       return
@@ -51,8 +55,8 @@ export default function Navbar() {
 
     // If wallet is not on the active network, switch wallet to current mode's Arc chain
     let targetChain
-    if (!isWalletAligned) {
-      targetChain = isMainnet ? arcMainnet : arcTestnet
+    if (!allowTestnet || !isWalletAligned) {
+      targetChain = (!allowTestnet || isMainnet) ? arcMainnet : arcTestnet
     } else {
       // If already aligned, toggle to the other mode
       const nextMode = toggleNetworkMode()
@@ -204,14 +208,20 @@ export default function Navbar() {
 
             {/* Right Buttons */}
             <div className="flex items-center gap-3">
-              {/* Dynamic Network Badge & Toggle */}
+              {/* Dynamic Network Badge (toggle visible only when ?testnet=1 unlocked) */}
               <button
                 onClick={handleToggleNetwork}
-                title={`Switch to ${isTestnet ? 'Arc Mainnet' : 'Arc Testnet'}`}
-                className={`px-2.5 sm:px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-1.5 sm:gap-2 transition-all cursor-pointer group active:scale-95 ${
+                title={
+                  allowTestnet
+                    ? `Switch to ${isTestnet ? 'Arc Mainnet' : 'Arc Testnet'}`
+                    : (isConnected && !isWalletAligned ? 'Switch wallet to Arc Mainnet' : 'Arc Mainnet')
+                }
+                className={`px-2.5 sm:px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-1.5 sm:gap-2 transition-all group ${
                   isTestnet
-                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20 hover:border-amber-400'
-                    : 'bg-dark-card border-dark-border text-white hover:border-green-500/40 hover:bg-white/5'
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-300 hover:bg-amber-500/20 hover:border-amber-400 cursor-pointer active:scale-95'
+                    : allowTestnet || (isConnected && !isWalletAligned)
+                      ? 'bg-dark-card border-dark-border text-white hover:border-green-500/40 hover:bg-white/5 cursor-pointer active:scale-95'
+                      : 'bg-dark-card border-dark-border text-white cursor-default'
                 }`}
               >
                 <div
@@ -223,14 +233,16 @@ export default function Navbar() {
                 ></div>
                 <span className="hidden sm:inline">{isTestnet ? 'Arc Testnet' : 'Arc Mainnet'}</span>
                 <span className="sm:hidden">{isTestnet ? 'Testnet' : 'Mainnet'}</span>
-                <svg
-                  className="w-3 h-3 text-dark-muted group-hover:text-white transition-transform group-hover:rotate-180 duration-300 ml-0.5 opacity-70"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  stroke="currentColor"
-                >
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" />
-                </svg>
+                {allowTestnet && (
+                  <svg
+                    className="w-3 h-3 text-dark-muted group-hover:text-white transition-transform group-hover:rotate-180 duration-300 ml-0.5 opacity-70"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke="currentColor"
+                  >
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" />
+                  </svg>
+                )}
               </button>
 
               {/* Wallet Button */}
