@@ -369,13 +369,13 @@ export default function InvoiceHistory({ onUpdateStats, isNotebook = false }) {
             // This prevents "Paid" items (which might be 'pending' in local storage) from being deleted as "Expired"
             syncLocalLinks(receivedLinks);
 
-            // Clear Local
-            clearPaymentLinksByScope(scope, address);
-            clearSentPaymentsByScope(scope, address);
+            // Clear Local -- network-isolated (Mainnet vs Testnet)
+            clearPaymentLinksByScope(scope, address, chainId);
+            clearSentPaymentsByScope(scope, address, chainId);
 
-            // Clear Backend
+            // Clear Backend -- pass chainId to only delete current network records
             if (isConnected && address) {
-                await invoiceAPI.deleteByWallet(address, scope);
+                await invoiceAPI.deleteByWallet(address, scope, chainId);
             }
 
             addToast('Activity Cleared', `${scope.toUpperCase()} data has been deleted.`);

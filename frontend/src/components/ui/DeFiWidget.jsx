@@ -447,7 +447,7 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
         }
       }
 
-      // 3. Try Tower Multi-DEX Aggregator if Tower selected
+      // 3. Try Tower Aggregator if Tower selected
       const activeTowerKey = isCurrentMainnet ? TOWER_KEY_PRD : TOWER_KEY_TEST;
       if (activeDEX === 'tower' && activeTowerKey) {
         try {
@@ -478,7 +478,7 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
             if (currentFetchId !== fetchIdRef.current) return;
             setQuote({
               amountOutDecimals: formattedOut,
-              routeString: `Tower Multi-DEX (${resData.data.dexName || 'Best Route'})`,
+              routeString: `Tower DEX (${resData.data.dexName || 'Best Route'})`,
               priceImpact: (resData.data.priceImpact || 0).toFixed(2),
               towerQuote: resData.data,
               provider: 'tower'
@@ -528,6 +528,7 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
       return;
     }
 
+    // Testnet quote (Synthra / Tower preserved as before)
     try {
       const activeSynthraKey = isCurrentMainnet ? SYNTHRA_KEY_PRD : SYNTHRA_KEY_TEST;
       const res = await fetch(`${SYNTHRA_API}/v1/quote`, {
@@ -547,7 +548,7 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
 
       if (data.state === 'Not found') throw new Error('No liquidity for this pair');
       if (data.state !== 'Success')   throw new Error(`No route: ${data.state}`);
-      
+
       if (currentFetchId !== fetchIdRef.current) return;
       setQuote(data);
     } catch (err) {
@@ -656,7 +657,12 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
       setBridgeChainOut(selection.chain);
       setBridgeTokenOut(selection.token);
     }
-    setQuote(null);
+    if (activeTab === 'bridge' && amount && Number(amount) > 0) {
+      setQuote({ amountOutDecimals: amount, routeString: 'CCTP Routing', priceImpact: '0.00' });
+    } else {
+      setQuote(null);
+    }
+    setSwapStatus('idle');
   };
 
   const [isBridgeExecutionModalOpen, setIsBridgeExecutionModalOpen] = useState(false);
@@ -701,6 +707,10 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
 
     if (isWrongChain) {
       await handleSwitchNetwork(activeSwapChainId);
+      return;
+    }
+
+    if (activeTab === 'swap' && selectedDEX !== 'uniswap' && isCurrentMainnet) {
       return;
     }
 
@@ -864,7 +874,7 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
       ? true
       : ((activeTab === 'swap' && isWrongChain) || isBridgeWrongChain)
         ? false 
-        : (swapLoading || quoteLoading || !quote || isBelowMinBridge || isInsufficientBalance || swapStatus === 'success')
+        : (swapLoading || (activeTab === 'swap' && (quoteLoading || !quote)) || isBelowMinBridge || isInsufficientBalance || swapStatus === 'success')
   );
 
   return (
@@ -1409,7 +1419,7 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
                             )}
                           </div>
                           <span className="text-[11px] text-dark-muted font-medium whitespace-nowrap">
-                            {q.id === 'uniswap' ? 'On-Chain Pool' : 'Multi-DEX'}
+                            On-Chain Pool
                           </span>
                         </div>
                       </div>
@@ -1426,6 +1436,16 @@ export default function DeFiWidget({ defaultTab = 'swap' }) {
                     </div>
                   );
                 })}
+
+                {/* Liquidity notice when Tower or Synthra is selected on Arc Mainnet */}
+                {selectedDEX !== 'uniswap' && isCurrentMainnet && (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs flex items-start gap-2.5 mt-1">
+                    <span className="text-base shrink-0 leading-none mt-0.5">⚠️</span>
+                    <span className="leading-relaxed">
+                      DEX liquidity pools are awaiting liquidity on Arc Mainnet. Swaps will execute automatically as liquidity is funded on {selectedDEX === 'synthra' ? 'Synthra DEX' : 'Tower DEX'}.
+                    </span>
+                  </div>
+                )}
 
                 {/* Collapsible toggle for remaining routes */}
                 {dexQuotes.length > 1 && (

@@ -15,6 +15,11 @@ import bitgetIcon from '../../assets/wallet-icons/bitget.png'
 import okxIcon from '../../assets/wallet-icons/okx.png'
 import braveIcon from '../../assets/wallet-icons/brave.svg'
 
+// Safe inline SVG fallback (never breaks due to external URL issues)
+const DEFAULT_WALLET_ICON = `data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#60A5FA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="3" fill="#0F172A"/><path d="M16 12h5v3h-5a1.5 1.5 0 0 1 0-3Z" fill="#3B82F6"/><path d="M6 6V5a2 2 0 0 1 2-2h9"/></svg>'
+)}`
+
 export default function WalletModal({ isOpen, onClose, connectors, onSelectWallet }) {
     // Detect installed wallets by checking if connector is ready
     const installedWallets = connectors.filter(c => c.ready !== false && c.name !== 'Injected')
@@ -31,24 +36,24 @@ export default function WalletModal({ isOpen, onClose, connectors, onSelectWalle
         'Backpack': backpackIcon,
         'Keplr': keplrIcon,
         'Safe': safeIcon,
-        'Trust Wallet': 'https://avatars.githubusercontent.com/u/32179842?s=200&v=4', // Fallback URL
+        'Trust Wallet': 'https://avatars.githubusercontent.com/u/32179842?s=200&v=4',
         'Trust': 'https://avatars.githubusercontent.com/u/32179842?s=200&v=4',
         'Brave Wallet': braveIcon,
         'Brave': braveIcon,
         'OKX Wallet': okxIcon,
         'Bitget Wallet': bitgetIcon,
         'BitKeep': bitgetIcon,
-        'Injected': 'https://www.svgrepo.com/show/331309/ethereum.svg' // Fallback URL
+        'Injected': DEFAULT_WALLET_ICON
     }
 
     const getWalletIcon = (connector) => {
-        if (!connector) return walletIcons['Injected']
+        if (!connector) return DEFAULT_WALLET_ICON
 
-        // Check by Name (Direct)
-        const name = connector.name
+        // 1. Check by exact Name
+        const name = connector.name || ''
         if (walletIcons[name]) return walletIcons[name]
 
-        // Check by ID (More reliable for some)
+        // 2. Check by ID
         const id = connector.id?.toLowerCase()
         if (id) {
             if (id.includes('rabby')) return walletIcons['Rabby Wallet']
@@ -65,7 +70,7 @@ export default function WalletModal({ isOpen, onClose, connectors, onSelectWalle
             if (id.includes('walletconnect')) return walletIcons['WalletConnect']
         }
 
-        // Check by Name (Fuzzy)
+        // 3. Check by Name (Fuzzy)
         const lowerName = name.toLowerCase()
         if (lowerName.includes('rabby')) return walletIcons['Rabby Wallet']
         if (lowerName.includes('phantom')) return walletIcons['Phantom']
@@ -81,7 +86,10 @@ export default function WalletModal({ isOpen, onClose, connectors, onSelectWalle
         if (lowerName.includes('safe')) return walletIcons['Safe']
         if (lowerName.includes('walletconnect')) return walletIcons['WalletConnect']
 
-        return walletIcons['Injected']
+        // 4. Use native EIP-6963 icon injected by the browser wallet (e.g. Noir Wallet, etc.)
+        if (connector.icon) return connector.icon
+
+        return DEFAULT_WALLET_ICON
     }
 
     return (
@@ -146,8 +154,17 @@ export default function WalletModal({ isOpen, onClose, connectors, onSelectWalle
                                                             }}
                                                             className="w-full flex items-center gap-3 p-3 rounded-xl bg-white/[0.03] border border-white/10 hover:bg-white/[0.07] hover:border-blue-500/30 transition-all group"
                                                         >
-                                                            <div className="w-8 h-8 flex items-center justify-center">
-                                                                <img src={getWalletIcon(connector)} alt={connector.name} className="w-full h-full object-contain p-0.5" />
+                                                            <div className="w-8 h-8 flex items-center justify-center shrink-0">
+                                                                <img
+                                                                    src={getWalletIcon(connector)}
+                                                                    alt={connector.name}
+                                                                    className="w-full h-full object-contain p-0.5 rounded-lg"
+                                                                    onError={(e) => {
+                                                                        if (e.currentTarget.src !== DEFAULT_WALLET_ICON) {
+                                                                            e.currentTarget.src = DEFAULT_WALLET_ICON
+                                                                        }
+                                                                    }}
+                                                                />
                                                             </div>
                                                             <div className="flex-1 text-left">
                                                                 <div className="font-semibold text-sm text-white group-hover:text-blue-400 transition-colors">

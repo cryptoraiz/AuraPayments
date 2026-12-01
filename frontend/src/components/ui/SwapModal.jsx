@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useChainId } from 'wagmi';
+import { useChainId, useSwitchChain } from 'wagmi';
 import { arcMainnet, arcTestnet } from '../../config/wagmi';
-import { arcGasHeadroom, waitForReceipt, toHexValue } from '../../utils/chainUtils';
+import { useActiveArcChain } from '../../hooks/useActiveArcChain';
+import { arcGasHeadroom, waitForReceipt, toHexValue, ensureWalletChain } from '../../utils/chainUtils';
 import { saveTrade } from '../../utils/localStorage';
 import {
   getUniswapAllowance,
@@ -21,7 +22,9 @@ const UNISWAP_KEY      = import.meta.env.VITE_UNISWAP_API_KEY || '';
 
 export default function SwapModal({ isOpen, onClose, tokenIn, tokenOut, amountIn, amountOut, rawAmountIn, userAddress, quote, selectedDEX = 'uniswap', slippage = '0.5', onComplete }) {
   const chainId = useChainId();
-  const activeChainId = chainId === arcTestnet.id ? arcTestnet.id : arcMainnet.id;
+  const { switchChainAsync } = useSwitchChain();
+  const { chainId: activeArcChainId } = useActiveArcChain();
+  const activeChainId = tokenIn?.chainId || activeArcChainId || (chainId === arcTestnet.id ? arcTestnet.id : arcMainnet.id);
   const isMainnet = activeChainId === arcMainnet.id;
   const [currentStep, setCurrentStep] = useState(0); // 0: approve, 1: swap, 2: wait, 3: success
   const [status, setStatus] = useState('idle'); // idle, loading, error
@@ -48,6 +51,8 @@ export default function SwapModal({ isOpen, onClose, tokenIn, tokenOut, amountIn
     setErrorMsg('');
 
     try {
+      await ensureWalletChain(activeChainId, switchChainAsync);
+
       // 0. Uniswap V3 Execution (Only when Uniswap is specifically selected)
       if (selectedDEX === 'uniswap') {
         if (isMainnet) {
@@ -113,6 +118,9 @@ export default function SwapModal({ isOpen, onClose, tokenIn, tokenOut, amountIn
             chainId: activeChainId,
             provider: 'Uniswap V3'
           });
+          if (onComplete) {
+            onComplete({ hash, amountIn, amountOut, tokenIn, tokenOut });
+          }
           return;
         }
 
@@ -172,6 +180,9 @@ export default function SwapModal({ isOpen, onClose, tokenIn, tokenOut, amountIn
               chainId: activeChainId,
               provider: 'Uniswap V3'
             });
+            if (onComplete) {
+              onComplete({ hash, amountIn, amountOut, tokenIn, tokenOut });
+            }
             return;
           }
         }
@@ -182,7 +193,7 @@ export default function SwapModal({ isOpen, onClose, tokenIn, tokenOut, amountIn
       const activeSynthraKey = chainId === arcMainnet.id ? SYNTHRA_KEY_PRD : SYNTHRA_KEY_TEST;
       const isSynthraSelected = selectedDEX === 'synthra';
 
-      // 1. Tower Multi-DEX / UnitFlow execution
+      // 1. Tower / UnitFlow execution
       if (!isSynthraSelected && quote?.towerQuote && activeTowerKey) {
         const buildRes = await fetch(`${TOWER_API}/api/public/swap/build-tx`, {
           method: 'POST',
@@ -242,7 +253,7 @@ export default function SwapModal({ isOpen, onClose, tokenIn, tokenOut, amountIn
           amountOut,
           status: 'Confirmed',
           chainId: arcMainnet.id,
-          provider: 'Tower Multi-DEX'
+          provider: 'Tower DEX'
         });
         return;
       }

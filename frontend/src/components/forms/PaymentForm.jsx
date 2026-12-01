@@ -19,11 +19,12 @@ export default function PaymentForm({ theme = 'modern', isNotebook = false }) {
   const [searchParams] = useSearchParams()
 
   // State
+  const queryCurrency = (searchParams.get('currency') || '').toUpperCase()
   const [formData, setFormData] = useState({
     name: searchParams.get('client') || '',
     wallet: '',
     amount: searchParams.get('amount') || '',
-    currency: 'USDC',
+    currency: queryCurrency === 'EURC' || queryCurrency === 'USDC' ? queryCurrency : 'USDC',
     description: searchParams.get('desc') || '',
   })
   const [generatedLink, setGeneratedLink] = useState('')
@@ -59,12 +60,14 @@ export default function PaymentForm({ theme = 'modern', isNotebook = false }) {
     const qAmount = searchParams.get('amount')
     const qClient = searchParams.get('client')
     const qDesc = searchParams.get('desc')
-    if (qAmount || qClient || qDesc) {
+    const qCurrency = (searchParams.get('currency') || '').toUpperCase()
+    if (qAmount || qClient || qDesc || qCurrency) {
       setFormData(prev => ({
         ...prev,
         amount: qAmount || prev.amount,
         name: qClient || prev.name,
-        description: qDesc || prev.description
+        description: qDesc || prev.description,
+        currency: (qCurrency === 'EURC' || qCurrency === 'USDC') ? qCurrency : prev.currency
       }))
     }
   }, [searchParams])

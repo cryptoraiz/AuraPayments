@@ -151,11 +151,14 @@ export const deletePaymentLink = (linkId) => {
 };
 
 /**
- * Clear payment links with scope
+ * Clear payment links with scope — NETWORK ISOLATED (only clears current network)
  */
-export const clearPaymentLinksByScope = (scope = 'all', walletAddress) => {
+export const clearPaymentLinksByScope = (scope = 'all', walletAddress, chainId) => {
     try {
-        if (scope === 'all') {
+        // Network isolation: determine if clearing mainnet or testnet
+        const isMainnetClear = chainId ? Number(chainId) === 5042 : null;
+
+        if (scope === 'all' && isMainnetClear === null) {
             localStorage.removeItem(STORAGE_KEY);
             return true;
         }
@@ -169,7 +172,15 @@ export const clearPaymentLinksByScope = (scope = 'all', walletAddress) => {
             const isOwner = link.creatorAddress?.toLowerCase() === walletAddress?.toLowerCase();
             if (walletAddress && !isOwner) return true; // Keep others
 
+            // NETWORK ISOLATION: Only delete items from the CURRENT network
+            if (isMainnetClear !== null) {
+                const linkIsMainnet = isMainnetInvoice(link);
+                if (isMainnetClear !== linkIsMainnet) return true; // Keep items from OTHER network
+            }
+
             let shouldDelete = false;
+
+            if (scope === 'all') shouldDelete = true;
 
             if (scope === 'pending') {
                 // Delete if pending AND created > 24h ago
@@ -182,7 +193,7 @@ export const clearPaymentLinksByScope = (scope = 'all', walletAddress) => {
                 if (link.status === 'pending' && isOld) shouldDelete = true;
             }
             if (scope === 'received') {
-                // For 'received', it's usually checking if status is paid. 
+                // For 'received', it's usually checking if status is paid.
                 // LocalStorage 'links' are usually ones WE created (so we are receiver).
                 if (link.status === 'paid') shouldDelete = true;
             }
@@ -288,24 +299,35 @@ export const getSentPaymentsByWallet = (walletAddress, chainId) => {
 };
 
 /**
- * Clear sent payments with scope
+ * Clear sent payments with scope -- NETWORK ISOLATED
  */
-export const clearSentPaymentsByScope = (scope = 'all', walletAddress) => {
+export const clearSentPaymentsByScope = (scope = 'all', walletAddress, chainId) => {
     try {
         // 'sent' items are ONLY relevant for 'sent' scope or 'all'
         if (scope !== 'all' && scope !== 'sent') return true; // Do nothing
 
+        const isMainnetClear = chainId ? Number(chainId) === 5042 : null;
+
         if (scope === 'all') {
-            localStorage.removeItem(SENT_PAYMENTS_KEY);
-            return true;
+            if (isMainnetClear === null) {
+                localStorage.removeItem(SENT_PAYMENTS_KEY);
+                return true;
+            }
+            // For 'all' with a chainId, fall through to filter by network
         }
 
-        if (scope === 'sent') {
-            // Delete ALL sent payments for this wallet
+        if (scope === 'sent' || scope === 'all') {
+            // Delete sent payments for this wallet ON CURRENT NETWORK ONLY
             let payments = getSentPayments();
             payments = payments.filter(p => {
                 const isPayer = p.payer?.toLowerCase() === walletAddress?.toLowerCase();
-                return !isPayer; // Keep if NOT payer (i.e. delete if IS payer)
+                if (!isPayer) return true; // Keep if NOT payer
+                // Network isolation: keep if it belongs to the OTHER network
+                if (isMainnetClear !== null) {
+                    const pIsMainnet = isMainnetInvoice(p);
+                    if (isMainnetClear !== pIsMainnet) return true;
+                }
+                return false; // Delete
             });
             localStorage.setItem(SENT_PAYMENTS_KEY, JSON.stringify(payments));
             return true;

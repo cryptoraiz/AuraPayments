@@ -262,7 +262,7 @@ export default function TradeHistoryModal({ isOpen, onClose, filterType = 'all' 
                                                                         {item.type} {Number(item.amountIn).toLocaleString('en-US', { maximumFractionDigits: 6 })} {item.tokenIn}
                                                                     </h3>
                                                                     <p className="text-white/40 text-[11px] font-medium tracking-wide uppercase">
-                                                                        {item.type === 'Bridge' ? 'Cross-Chain (CCTP)' : (item.provider || 'Synthra AMM')}
+                                                                        {item.type === 'Bridge' ? 'Cross-Chain (CCTP)' : (item.provider || (item.chainId === arcMainnet.id || (item.fromChain || '').toLowerCase().includes('mainnet') ? 'Uniswap V3' : 'Synthra AMM'))}
                                                                     </p>
                                                                 </div>
                                                             </div>
@@ -352,7 +352,7 @@ export default function TradeHistoryModal({ isOpen, onClose, filterType = 'all' 
                                         {selectedTrade.type} {Number(selectedTrade.amountIn).toLocaleString('en-US', { maximumFractionDigits: 6 })} {selectedTrade.tokenIn}
                                     </h2>
                                     <span className="text-sm font-medium text-white/50 bg-white/5 px-3 py-1 rounded-full mt-2">
-                                        via {selectedTrade.type === 'Bridge' ? 'CCTP' : 'Synthra AMM'}
+                                        via {selectedTrade.type === 'Bridge' ? 'CCTP' : (selectedTrade.provider || (selectedTrade.chainId === arcMainnet.id || (selectedTrade.fromChain || '').toLowerCase().includes('mainnet') ? 'Uniswap V3' : 'Synthra AMM'))}
                                     </span>
                                 </div>
 
@@ -394,7 +394,7 @@ export default function TradeHistoryModal({ isOpen, onClose, filterType = 'all' 
                                            <span>Route</span>
                                        </div>
                                        <div className="text-[14px] font-bold text-blue-400 flex items-center gap-1">
-                                            {selectedTrade.type === 'Bridge' ? 'CCTP (Fast)' : 'Synthra (Fast)'}
+                                            {selectedTrade.type === 'Bridge' ? 'CCTP (Fast)' : (selectedTrade.provider ? `${selectedTrade.provider} (Fast)` : (selectedTrade.chainId === arcMainnet.id || (selectedTrade.fromChain || '').toLowerCase().includes('mainnet') ? 'Uniswap V3 (Fast)' : 'Synthra (Fast)'))}
                                             <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" /></svg>
                                        </div>
                                    </div>

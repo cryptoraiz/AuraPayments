@@ -266,47 +266,56 @@ async function handleGetInvoicesByWallet(req, res, wallet) {
 async function handleDeleteInvoicesByWallet(req, res, wallet) {
     if (!wallet) return res.status(400).json({ error: 'Wallet required' });
 
-    // Parse scope from URL (e.g. ?scope=expired)
+    // Parse scope and chainId from URL for network isolation (e.g. ?scope=expired&chainId=5042)
     // Default to 'all' for backward compatibility
     const url = new URL(req.url, `http://${req.headers.host}`);
     const scope = url.searchParams.get('scope') || 'all';
+    const chainIdRaw = url.searchParams.get('chainId');
+    const chainId = chainIdRaw ? Number(chainIdRaw) : null;
 
     const db = await getDb();
     try {
         let q = '';
         const v = [wallet];
 
+        // Returns extra SQL AND clause + pushes chainId to v if network isolation is requested
+        function addChainFilter() {
+            if (chainId === null) return '';
+            v.push(chainId);
+            return ` AND "chainId" = $${v.length}`;
+        }
+
         switch (scope) {
             case 'pending':
-                // Delete pending created in the last 24h
-                q = 'DELETE FROM invoices WHERE ("fromWallet" = $1 OR "recipientWallet" = $1) AND status = \'pending\' AND "createdAt" > $2';
-                v.push(Date.now() - 24 * 60 * 60 * 1000); // 24h ago
+                // Delete pending invoices created in the last 24h
+                v.push(Date.now() - 24 * 60 * 60 * 1000);
+                q = `DELETE FROM invoices WHERE ("fromWallet" = $1 OR "recipientWallet" = $1) AND status = 'pending' AND "createdAt" > $2${addChainFilter()}`;
                 break;
 
             case 'expired':
-                // Delete pending created older than 24h
-                q = 'DELETE FROM invoices WHERE ("fromWallet" = $1 OR "recipientWallet" = $1) AND status = \'pending\' AND "createdAt" <= $2';
-                v.push(Date.now() - 24 * 60 * 60 * 1000); // 24h ago
+                // Delete pending invoices older than 24h
+                v.push(Date.now() - 24 * 60 * 60 * 1000);
+                q = `DELETE FROM invoices WHERE ("fromWallet" = $1 OR "recipientWallet" = $1) AND status = 'pending' AND "createdAt" <= $2${addChainFilter()}`;
                 break;
 
             case 'received':
-                // Delete PAIF items where user is recipient
-                q = 'DELETE FROM invoices WHERE "recipientWallet" = $1 AND status = \'paid\'';
+                // Delete paid items where user is recipient
+                q = `DELETE FROM invoices WHERE "recipientWallet" = $1 AND status = 'paid'${addChainFilter()}`;
                 break;
 
             case 'sent':
-                // Delete items where user is sender (regardless of status, but usually paid)
-                q = 'DELETE FROM invoices WHERE "fromWallet" = $1';
+                // Delete items where user is sender (regardless of status)
+                q = `DELETE FROM invoices WHERE "fromWallet" = $1${addChainFilter()}`;
                 break;
 
             case 'all':
             default:
-                q = 'DELETE FROM invoices WHERE "fromWallet" = $1 OR "recipientWallet" = $1';
+                q = `DELETE FROM invoices WHERE ("fromWallet" = $1 OR "recipientWallet" = $1)${addChainFilter()}`;
                 break;
         }
 
         await db.query(q, v);
-        return res.status(200).json({ success: true, message: `History cleared (Scope: ${scope})` });
+        return res.status(200).json({ success: true, message: `History cleared (Scope: ${scope}, Network: ${chainId || 'all'})` });
     } catch (e) {
         return res.status(500).json({ error: e.message });
     }
