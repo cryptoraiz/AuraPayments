@@ -40,7 +40,7 @@ const KNOWN_CHAIN_CONFIGS = {
     chainId: '0x13b2',
     chainName: 'Arc',
     nativeCurrency: { name: 'USDC', symbol: 'USDC', decimals: 18 },
-    rpcUrls: ['https://5042.rpc.thirdweb.com', 'https://rpc.mainnet.arc.io'],
+    rpcUrls: ['https://rpc.mainnet.arc.io', 'https://5042.rpc.thirdweb.com'],
     blockExplorerUrls: ['https://explorer.arc.io'],
   },
   5042002: {

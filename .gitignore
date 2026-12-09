@@ -46,3 +46,9 @@ lerna-debug.log*
 
 Thumbs.db
 img/
+*.mp4
+*.zip
+*.ps1
+Integrações/
+aura-vault-logo.svg
+frontend/scripts/

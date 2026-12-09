@@ -8,16 +8,30 @@ import { arcMainnet, arcTestnet } from '../config/wagmi';
 import WalletModal from '../components/ui/WalletModal';
 import SwapModal from '../components/ui/SwapModal';
 import BridgeModal from '../components/ui/BridgeModal';
+import AgentWalletModal from '../components/ui/AgentWalletModal';
 import { getTokenBySymbol } from '../config/tokens';
 import { getChainById, getAllChains } from '../config/chains';
-import { toRaw, arcGasHeadroom, waitForReceipt, ensureWalletChain } from '../utils/chainUtils';
+import { toRaw } from '../utils/chainUtils';
 import {
   fetchUniswapArcQuote,
-  getUniswapAllowance,
-  buildUniswapApproveTx,
-  buildUniswapSwapTx
+  estimateAssetValueInUsdc,
+  fetchLiveTokenUsdRates,
 } from '../utils/uniswapArc';
-import { executeCctpBridge } from '../utils/cctpBridge';
+import {
+  executeCctpBridge,
+  fetchChainErc20Balance,
+  fetchExternalUsdcBalances,
+} from '../utils/cctpBridge';
+import {
+  getCachedAgentSession,
+  clearCachedAgentSession,
+  fetchCircleAgentStatus,
+  fetchAgentBalances,
+  fundAgentFromMainWallet,
+  withdrawAgentToMainWallet,
+  executeAgentUniswapSwap,
+  createCircleAgentCctpExecutor,
+} from '../utils/agentWallet';
 import { saveTrade, savePaymentLink } from '../utils/localStorage';
 import { invoiceAPI } from '../services/invoiceService';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -86,12 +100,142 @@ export default function ArcAIPage() {
     return currentUsdcBalance;
   };
 
-  const refetchAllBalances = () => {
-    refetchBalance?.();
-    refetchEurcBalance?.();
-    refetchCirbtcBalance?.();
-    refetchUsdtBalance?.();
+  // Dedicated Agent Wallet (Encrypted Local Keystore + Zero-Popup Session Signer)
+  const [unlockedAgent, setUnlockedAgent] = useState(null);
+  const [storedAgentAddr, setStoredAgentAddr] = useState(null);
+  const [hasAgentKey, setHasAgentKey] = useState(false);
+  const [agentBalances, setAgentBalances] = useState({ USDC: 0, EURC: 0, cirBTC: 0, USDT: 0 });
+  const [isAgentModalOpen, setIsAgentModalOpen] = useState(false);
+  const [agentModalSection, setAgentModalSection] = useState('auto');
+  const [agentModalAsset, setAgentModalAsset] = useState(null);
+  const [agentModalAmount, setAgentModalAmount] = useState(null);
+
+  const openAgentModal = (section = 'auto', options = {}) => {
+    setAgentModalSection(section);
+    setAgentModalAsset(options?.asset || null);
+    setAgentModalAmount(options?.amount ?? null);
+    setIsAgentModalOpen(true);
   };
+
+  const refreshAgentBalances = async (addrOverride = null) => {
+    const targetAddr = addrOverride || unlockedAgent?.address || storedAgentAddr;
+    if (!targetAddr) {
+      setAgentBalances({ USDC: 0, EURC: 0, cirBTC: 0, USDT: 0 });
+      return;
+    }
+    const bals = await fetchAgentBalances(targetAddr, chainId);
+    setAgentBalances(bals);
+  };
+
+  const getAgentTokenBalance = (symbol) => {
+    const sym = (symbol || 'USDC').toUpperCase();
+    if (sym === 'EURC') return agentBalances.EURC || 0;
+    if (sym === 'CIRBTC') return agentBalances.cirBTC || 0;
+    if (sym === 'USDT') return agentBalances.USDT || 0;
+    return agentBalances.USDC || 0;
+  };
+
+  const [externalBalances, setExternalBalances] = useState({});
+  const extBalFetchedAtRef = useRef(0);
+
+  const refreshExternalBalances = async (force = false) => {
+    if (!address || !isConnected) {
+      setExternalBalances({});
+      return {};
+    }
+    const age = Date.now() - extBalFetchedAtRef.current;
+    if (!force && age < 20_000 && Object.keys(externalBalances).length > 0) {
+      return externalBalances;
+    }
+    try {
+      const ext = await Promise.race([
+        fetchExternalUsdcBalances(address, isTestnet),
+        new Promise((resolve) => setTimeout(() => resolve(null), 2600)),
+      ]);
+      if (ext && Object.keys(ext).length > 0) {
+        extBalFetchedAtRef.current = Date.now();
+        setExternalBalances(ext);
+        return ext;
+      }
+    } catch (_) {}
+    return externalBalances;
+  };
+
+  useEffect(() => {
+    if (!address || !isConnected) {
+      setExternalBalances({});
+      extBalFetchedAtRef.current = 0;
+      return;
+    }
+    refreshExternalBalances(true);
+  }, [address, isConnected, isTestnet]);
+
+  const refetchAllBalances = async () => {
+    await Promise.all([
+      refetchBalance?.(),
+      refetchEurcBalance?.(),
+      refetchCirbtcBalance?.(),
+      refetchUsdtBalance?.(),
+      refreshAgentBalances(),
+      refreshExternalBalances(true),
+    ]);
+  };
+
+  useEffect(() => {
+    const targetAddr = unlockedAgent?.address || storedAgentAddr;
+    if (!isAgentModalOpen || !targetAddr) return;
+    refreshAgentBalances(targetAddr);
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshAgentBalances(targetAddr);
+      }
+    }, 4_000);
+    return () => clearInterval(id);
+  }, [isAgentModalOpen, unlockedAgent?.address, storedAgentAddr, chainId]);
+
+  useEffect(() => {
+    let active = true;
+    setUnlockedAgent(null);
+    if (!address || !isConnected) {
+      setStoredAgentAddr(null);
+      setHasAgentKey(false);
+      setAgentBalances({ USDC: 0, EURC: 0, cirBTC: 0, USDT: 0 });
+      return;
+    }
+
+    const cached = getCachedAgentSession(address, chainId);
+    if (cached) {
+      setUnlockedAgent({
+        address: cached.address,
+        sessionToken: cached.sessionToken,
+        expiresAt: cached.expiresAt,
+        chainId: cached.chainId,
+      });
+      setHasAgentKey(true);
+      setStoredAgentAddr(cached.address);
+      fetchAgentBalances(cached.address, chainId).then((b) => {
+        if (active) setAgentBalances(b);
+      });
+    } else {
+      fetchCircleAgentStatus(address, chainId).then((status) => {
+        if (!active) return;
+        setHasAgentKey(Boolean(status?.exists));
+        setStoredAgentAddr(status?.agentAddress || null);
+        if (status?.agentAddress) {
+          fetchAgentBalances(status.agentAddress, chainId).then((b) => {
+            if (active) setAgentBalances(b);
+          });
+        } else {
+          setAgentBalances({ USDC: 0, EURC: 0, cirBTC: 0, USDT: 0 });
+          setSpentAmount(0);
+        }
+      });
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [address, isConnected, chainId]);
 
   const [isWalletModalOpen, setIsWalletModalOpen] = useState(false);
   const [isSwapModalOpen, setIsSwapModalOpen] = useState(false);
@@ -117,8 +261,30 @@ export default function ArcAIPage() {
   });
   const [isLimitModalOpen, setIsLimitModalOpen] = useState(false);
   const [customLimitInput, setCustomLimitInput] = useState('10');
+  const [tokenUsdRates, setTokenUsdRates] = useState({ USDC: 1, USDT: 1, EURC: null, cirBTC: null });
 
   const remainingLimit = Math.max(0, spendingLimit - spentAmount);
+
+  useEffect(() => {
+    let active = true;
+    fetchLiveTokenUsdRates(chainId)
+      .then((rates) => {
+        if (active && rates) setTokenUsdRates(rates);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [chainId]);
+
+  const getSyncEstimatedUsdcValue = (symbol, amount, payloadEquiv = null) => {
+    const numAmt = Number(amount || 0);
+    if (!Number.isFinite(numAmt) || numAmt <= 0) return 0;
+    const symUpper = String(symbol || 'USDC').toUpperCase();
+    if (symUpper === 'USDC' || symUpper === 'USDT') return numAmt;
+    if (typeof payloadEquiv === 'number' && Number.isFinite(payloadEquiv)) return payloadEquiv;
+    const rateKey = symUpper === 'CIRBTC' ? 'cirBTC' : symUpper;
+    const unitRate = tokenUsdRates?.[rateKey];
+    return typeof unitRate === 'number' && unitRate > 0 ? numAmt * unitRate : null;
+  };
 
   // Sync autonomous mode state with wallet connection
   useEffect(() => {
@@ -229,6 +395,10 @@ export default function ArcAIPage() {
 
     try {
       let data = null;
+      let latestExtBalances = externalBalances;
+      if (address && isConnected && /(?:abast|abate|carreg|fund|top\s*up|traz|pont|bridg|arbit|optim|ether|polyg|base)/i.test(textToSend)) {
+        latestExtBalances = await refreshExternalBalances(false);
+      }
       const payloadBody = {
         messages: newMessages,
         userAddress: address,
@@ -240,6 +410,18 @@ export default function ArcAIPage() {
           EURC: currentEurcBalance,
           cirBTC: currentCirbtcBalance,
           ...(isTestnet ? { USDT: currentUsdtBalance } : {})
+        },
+        externalBalances: latestExtBalances,
+        agentWallet: {
+          exists: Boolean(hasAgentKey || unlockedAgent?.address || storedAgentAddr),
+          unlocked: Boolean(unlockedAgent?.sessionToken && unlockedAgent?.address),
+          address: unlockedAgent?.address || storedAgentAddr || null,
+          balances: {
+            USDC: agentBalances.USDC || 0,
+            EURC: agentBalances.EURC || 0,
+            cirBTC: agentBalances.cirBTC || 0,
+            ...(isTestnet ? { USDT: agentBalances.USDT || 0 } : {})
+          }
         },
         isAutonomousMode,
         spendingLimit,
@@ -272,10 +454,16 @@ export default function ArcAIPage() {
       }
 
       if (data && data.message) {
+        const userAskedForCap = /\b(teto|limite|cap|cota|allowance|safe\s*cap)\b/i.test(textToSend || '');
+        const cleanedContent = userAskedForCap
+          ? data.message.content
+          : String(data.message.content || '').replace(/\n?•\s*\*\*(?:Teto Restante|Remaining Cap):\*\*[^\n]*/gi, '');
+
         setMessages(prev => [...prev, { 
           role: 'assistant', 
-          content: data.message.content, 
-          action: data.action || null 
+          content: cleanedContent, 
+          action: data.action || null,
+          choices: Array.isArray(data.message?.choices) ? data.message.choices : (Array.isArray(data.choices) ? data.choices : null),
         }]);
         
         if (data.action) {
@@ -298,7 +486,7 @@ export default function ArcAIPage() {
     }
   };
 
-  const handleSwapSuccess = (swapResult) => {
+  const handleSwapSuccess = async (swapResult) => {
     try {
       confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
     } catch (_) {}
@@ -315,12 +503,20 @@ export default function ArcAIPage() {
 
     if (isAutonomousMode && amtIn) {
       const parsedAmt = Number(amtIn) || 0;
-      setSpentAmount(prev => {
-        const nextSpent = prev + parsedAmt;
-        const newRemaining = Math.max(0, spendingLimit - nextSpent);
-        addLog(`[POLICY] Cap debit recorded: ${parsedAmt} USDC. Remaining cap: ${newRemaining.toFixed(2)} USDC`);
-        return nextSpent;
-      });
+      const valRes = await estimateAssetValueInUsdc({ symbol: fromSymbol, amount: parsedAmt, chainId });
+      const debitUsdc = valRes?.priced && valRes.usdcValue !== null
+        ? Number(valRes.usdcValue.toFixed(2))
+        : (fromSymbol.toUpperCase() === 'USDC' ? parsedAmt : 0);
+
+      if (debitUsdc > 0) {
+        setSpentAmount(prev => {
+          const nextSpent = prev + debitUsdc;
+          const newRemaining = Math.max(0, spendingLimit - nextSpent);
+          const assetTag = fromSymbol.toUpperCase() !== 'USDC' ? `${parsedAmt} ${fromSymbol} (~${debitUsdc.toFixed(2)} USDC)` : `${debitUsdc} USDC`;
+          addLog(`[POLICY] Cap debit recorded: ${assetTag}. Remaining cap: ${newRemaining.toFixed(2)} USDC`);
+          return nextSpent;
+        });
+      }
     }
 
     if (hash) {
@@ -340,15 +536,19 @@ export default function ArcAIPage() {
     const burnHash = bridgeResult?.burnTxHash || bridgeResult?.receiveTxHash;
     const receiveHash = bridgeResult?.receiveTxHash || '';
     const amt = bridgeResult?.amount || bridgeModalData?.amount;
+    const fromChainObj = bridgeResult?.fromChain || bridgeModalData?.fromChain;
     const destChainObj = bridgeResult?.toChain || bridgeModalData?.toChain;
+    const fromName = fromChainObj?.name || networkName;
     const destName = destChainObj?.name || 'Destination Chain';
+    const isInbound = Number(fromChainObj?.id) !== Number(chainId);
+    const receiverTag = bridgeModalData?.targetWallet === 'agent' ? 'Agent Wallet' : 'Main Wallet';
     const destExplorerUrl = destChainObj?.explorer || '';
 
     addLog(`[AGENT] CCTP Bridge initiated & verified! ${burnHash ? `Tx: ${burnHash.slice(0, 10)}...${burnHash.slice(-8)}` : ''}`);
     addLog(`[SYSTEM] Cross-chain burn verified by Circle.`);
-    refetchBalance?.();
+    refetchAllBalances();
 
-    if (isAutonomousMode && amt) {
+    if (!isInbound && isAutonomousMode && amt) {
       const parsedAmt = Number(amt) || 0;
       setSpentAmount(prev => {
         const nextSpent = prev + parsedAmt;
@@ -358,24 +558,18 @@ export default function ArcAIPage() {
       });
     }
 
-    if (burnHash) {
-      setMessages(prev => [...prev, {
-        role: 'assistant',
-        content: `🌉 **Cross-Chain Bridge Completed!**\n\nBridged **${amt} USDC** from ${networkName} to **${destName}** via Circle CCTP.`,
-        txHash: burnHash,
-        destTxHash: receiveHash,
-        destChainName: destName,
-        destExplorerUrl
-      }]);
-    } else {
-      setMessages(prev => [...prev, {
-        role: 'assistant',
-        content: `🌉 **Cross-Chain Bridge Completed!**\n\nBridged **${amt} USDC** from ${networkName} to **${destName}** via Circle CCTP.`,
-        destTxHash: receiveHash,
-        destChainName: destName,
-        destExplorerUrl
-      }]);
-    }
+    const summaryText = isInbound
+      ? `🌉 **Cross-Chain Bridge Completed!**\n\nBridged **${amt} USDC** from **${fromName}** to **${receiverTag}** on **${destName}** via Circle CCTP.`
+      : `🌉 **Cross-Chain Bridge Completed!**\n\nBridged **${amt} USDC** from ${fromName} to **${destName}** via Circle CCTP.`;
+
+    setMessages(prev => [...prev, {
+      role: 'assistant',
+      content: summaryText,
+      ...(burnHash && !isInbound ? { txHash: burnHash } : {}),
+      destTxHash: receiveHash,
+      destChainName: destName,
+      destExplorerUrl
+    }]);
   };
 
   const executeAIAction = async (actionDetails, msgIdx) => {
@@ -390,19 +584,6 @@ export default function ArcAIPage() {
       const { amount, from, to } = actionDetails.payload || {};
       const swapAmount = Number(amount || 0);
       const fromSymbol = (from || 'USDC').toUpperCase();
-      const sourceBalance = getTokenBalance(fromSymbol);
-
-      // Strict balance check for the selected source token
-      if (swapAmount > sourceBalance) {
-        const balStr = sourceBalance.toFixed(fromSymbol === 'CIRBTC' ? 6 : 4);
-        const displaySym = fromSymbol === 'CIRBTC' ? 'cirBTC' : fromSymbol;
-        addLog(`[SECURITY] Blocked swap: Insufficient balance (${balStr} < ${swapAmount} ${displaySym})`);
-        setMessages(prev => [...prev, {
-          role: 'assistant',
-          content: `⚠️ **Insufficient Balance:** Your wallet currently has **${balStr} ${displaySym}**, which is insufficient to swap **${swapAmount} ${displaySym}**. Please top up your wallet or enter a lower amount.`
-        }]);
-        return;
-      }
 
       let tIn = getTokenBySymbol(from || 'USDC', chainId);
       let tOut = getTokenBySymbol(to || 'EURC', chainId);
@@ -426,73 +607,53 @@ export default function ArcAIPage() {
       const rawIn = toRaw(amount, tIn.decimals);
 
       // ==========================================
-      // AUTONOMOUS MODE: ZERO-MODAL DIRECT ON-CHAIN EXECUTION
+      // AUTONOMOUS MODE: ZERO-POPUP EXECUTION VIA AGENT WALLET (VALUE-NORMALIZED IN USDC)
       // ==========================================
-      const isWithinCap = isAutonomousMode && swapAmount <= remainingLimit;
+      let valRes = { usdcValue: swapAmount, priced: true, source: '1:1' };
+      if (isAutonomousMode && fromSymbol !== 'USDC' && fromSymbol !== 'USDT') {
+        valRes = await estimateAssetValueInUsdc({ symbol: fromSymbol, amount: swapAmount, chainId });
+        if (!valRes?.priced || valRes.usdcValue === null) {
+          addLog(`[SECURITY] Could not verify live USD rate for ${tIn.symbol}. Switching to manual approval.`);
+        }
+      }
+
+      const debitUsdc = valRes?.priced && valRes.usdcValue !== null
+        ? Number(valRes.usdcValue.toFixed(2))
+        : null;
+      const isWithinCap = isAutonomousMode && debitUsdc !== null && debitUsdc <= remainingLimit;
+
       if (isWithinCap && isMainnet) {
+        if (!unlockedAgent?.sessionToken || !unlockedAgent?.address) {
+          addLog('[AGENT WALLET] Create or authorize your Circle Agent Wallet to run zero-popup swaps.');
+          openAgentModal(hasAgentKey ? 'unlock' : 'create');
+          return;
+        }
+
+        const agentBal = getAgentTokenBalance(fromSymbol);
+        if (swapAmount > agentBal) {
+          addLog(`[AGENT WALLET] Insufficient Agent balance (${agentBal.toFixed(4)} < ${swapAmount} ${tIn.symbol}).`);
+          openAgentModal('fund');
+          return;
+        }
+
         setExecutingMsgIdx(msgIdx);
-        addLog(`[AUTONOMOUS] Policy verified: ${swapAmount} <= ${remainingLimit.toFixed(2)} USDC cap.`);
-        addLog(`[AUTONOMOUS] Routing swap on Uniswap V3 (${tIn.symbol} -> ${tOut.symbol})...`);
+        const capLabel = fromSymbol !== 'USDC' ? `${swapAmount} ${tIn.symbol} (~${debitUsdc.toFixed(2)} USDC)` : `${swapAmount} USDC`;
+        addLog(`[AUTONOMOUS] Policy verified: ${capLabel} <= ${remainingLimit.toFixed(2)} USDC cap.`);
+        addLog(`[AUTONOMOUS] Routing swap via Circle Agent Wallet on Uniswap V3 (${tIn.symbol} -> ${tOut.symbol})...`);
 
         try {
-          addLog(`[SYSTEM] Verifying wallet network (${networkName})...`);
-          await ensureWalletChain(chainId, switchChainAsync);
-
-          const quote = await fetchUniswapArcQuote({
+          const { txHash: hash, calculatedOut } = await executeAgentUniswapSwap({
+            ownerAddress: address,
+            agentAddress: unlockedAgent.address,
+            sessionToken: unlockedAgent.sessionToken,
+            chainId,
             tokenIn: tIn,
             tokenOut: tOut,
-            amountInRaw: rawIn,
-            slippage: 0.5
+            rawIn,
+            onLog: addLog,
           });
-          const calculatedOut = quote?.amountOutFormatted || '';
+          addLog(`[CONFIRMED] Swap finalized via Agent Wallet! ✅`);
 
-          // Step 1: Check token allowance and approve if needed
-          const currentAllowance = await getUniswapAllowance(tIn.address, address);
-          if (currentAllowance < BigInt(rawIn)) {
-            addLog(`[AUTONOMOUS] Approving ${tIn.symbol} allowance for Uniswap Router...`);
-            const approveTx = buildUniswapApproveTx(tIn.address, rawIn);
-            const approveHash = await window.ethereum.request({
-              method: 'eth_sendTransaction',
-              params: [{ from: address, to: approveTx.to, data: approveTx.data }]
-            });
-            addLog(`[TX] Approval broadcasted: ${approveHash.slice(0, 10)}...`);
-            await waitForReceipt(approveHash);
-            addLog(`[TX] Allowance confirmed on-chain ✅`);
-          }
-
-          // Step 2: Build & Broadcast Swap Transaction
-          addLog(`[AUTONOMOUS] Executing swap via SwapRouter02...`);
-          const swapTx = buildUniswapSwapTx({
-            tokenInAddress: tIn.address,
-            tokenOutAddress: tOut.address,
-            fee: quote?.fee || 500,
-            recipient: address,
-            amountInRaw: rawIn,
-            amountOutRaw: quote?.amountOutRaw,
-            slippage: 0.5,
-            path: quote?.path,
-            isMultihop: quote?.isMultihop
-          });
-
-          const hash = await window.ethereum.request({
-            method: 'eth_sendTransaction',
-            params: [{
-              from: address,
-              to: swapTx.to,
-              data: swapTx.data,
-              value: '0x0',
-              gas: arcGasHeadroom(350000)
-            }]
-          });
-
-          addLog(`[TX] Swap broadcasted! Hash: ${hash.slice(0, 10)}...${hash.slice(-6)}`);
-          addLog(`[AUTONOMOUS] Waiting for block finalization on Arc Network...`);
-
-          // Step 3: Wait for receipt
-          await waitForReceipt(hash);
-          addLog(`[CONFIRMED] Swap finalized on Arc Mainnet! ✅`);
-
-          // Save trade to history
           saveTrade({
             type: 'Swap',
             walletAddress: address,
@@ -503,42 +664,54 @@ export default function ArcAIPage() {
             amountOut: calculatedOut,
             status: 'Confirmed',
             chainId,
-            provider: 'Uniswap V3 (Autonomous)'
+            provider: 'Uniswap V3 (Agent Wallet)'
           });
 
-          // Update spent amount for policy engine
           setSpentAmount(prev => {
-            const nextSpent = prev + swapAmount;
+            const nextSpent = prev + debitUsdc;
             addLog(`[POLICY] Session spend updated: ${nextSpent.toFixed(2)} / ${spendingLimit.toFixed(2)} USDC`);
             return nextSpent;
           });
 
           setExecutedActions(prev => new Set([...prev, msgIdx]));
 
-          // Confetti celebration
           try {
             confetti({ particleCount: 90, spread: 65, origin: { y: 0.6 } });
           } catch (_) {}
 
-          // Post receipt in chat
           setMessages(prev => [...prev, {
             role: 'assistant',
-            content: `⚡ **Autonomous Swap Executed Successfully!**\n\nSwapped **${amount} ${tIn.symbol}** for **${calculatedOut || '~'} ${tOut.symbol}** directly via Uniswap V3 on Arc Mainnet within your Safe Cap policy.`,
-            txHash: hash
+            content: `⚡ **Swap Completed!**\n\nSwapped **${amount} ${tIn.symbol}** for **${calculatedOut || '~'} ${tOut.symbol}** on Uniswap V3.`,
+            txHash: hash,
           }]);
 
           refetchAllBalances();
         } catch (err) {
           console.error('[Autonomous Swap Error]:', err);
-          const isUserRejection = err?.code === 4001 || err?.message?.includes('rejected') || err?.message?.includes('denied');
-          if (isUserRejection) {
-            addLog(`[AUTONOMOUS] Transaction cancelled by user in wallet.`);
-          } else {
-            addLog(`[AUTONOMOUS ERROR] ${err?.message?.slice(0, 50) || 'Failed to execute direct swap.'}`);
+          if (err?.status === 401) {
+            clearCachedAgentSession(address);
+            setUnlockedAgent(null);
+            openAgentModal('unlock');
           }
+          addLog(`[AUTONOMOUS ERROR] ${err?.message?.slice(0, 60) || 'Failed to execute direct swap.'}`);
         } finally {
           setExecutingMsgIdx(null);
         }
+        return;
+      }
+
+      // Check Main Wallet balance for Copilot / Over-Cap flow
+      const sourceBalance = getTokenBalance(fromSymbol);
+      if (swapAmount > sourceBalance) {
+        const balStr = fromSymbol === 'CIRBTC'
+          ? (Math.floor((sourceBalance + 1e-12) * 100000000) / 100000000).toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0.00'
+          : sourceBalance.toFixed(4);
+        const displaySym = fromSymbol === 'CIRBTC' ? 'cirBTC' : fromSymbol;
+        addLog(`[SECURITY] Blocked swap: Insufficient balance (${balStr} < ${swapAmount} ${displaySym})`);
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: `⚠️ **Insufficient Balance:** Your wallet currently has **${balStr} ${displaySym}**, which is insufficient to swap **${swapAmount} ${displaySym}**. Please top up your wallet or enter a lower amount.`
+        }]);
         return;
       }
 
@@ -579,17 +752,9 @@ export default function ArcAIPage() {
     }
 
     if (actionDetails.action === 'UI_PREPARE_BRIDGE') {
-      const { amount, destination } = actionDetails.payload || {};
+      const { amount, destination, direction, targetWallet } = actionDetails.payload || {};
       const bridgeAmount = Number(amount || 0);
-
-      if (bridgeAmount > currentUsdcBalance) {
-        addLog(`[SECURITY] Blocked bridge: Insufficient balance (${currentUsdcBalance.toFixed(4)} < ${bridgeAmount} USDC)`);
-        setMessages(prev => [...prev, {
-          role: 'assistant',
-          content: `⚠️ **Insufficient Balance:** Your wallet currently has **${currentUsdcBalance.toFixed(4)} USDC**, which is insufficient to bridge **${bridgeAmount} USDC**.`
-        }]);
-        return;
-      }
+      const isInboundBridge = direction === 'inbound';
 
       const arcChain = getChainById(chainId);
       
@@ -617,25 +782,87 @@ export default function ArcAIPage() {
         matchedChain = allChains.find(c => c.isTestnet === isTestnet && c.id !== chainId);
       }
 
+      if (isInboundBridge) {
+        const srcToken = getTokenBySymbol('USDC', matchedChain?.id) || getTokenBySymbol('USDC', chainId);
+        const wantsAgentTarget = targetWallet === 'agent' && Boolean(unlockedAgent?.address || storedAgentAddr);
+        const targetAddr = wantsAgentTarget ? (unlockedAgent?.address || storedAgentAddr) : address;
+        const targetLabel = wantsAgentTarget ? 'Agent Wallet' : 'Main Wallet';
+
+        setExecutingMsgIdx(msgIdx);
+        let liveExtBal = null;
+        try {
+          if (matchedChain?.id && srcToken?.address) {
+            const balRes = await fetchChainErc20Balance(matchedChain.id, srcToken.address, address, srcToken.decimals ?? 6);
+            if (balRes !== null) {
+              liveExtBal = balRes.formatted;
+              setExternalBalances((prev) => ({ ...prev, [matchedChain.name]: liveExtBal }));
+            }
+          }
+        } finally {
+          setExecutingMsgIdx(null);
+        }
+
+        if (liveExtBal !== null && liveExtBal + 1e-12 < bridgeAmount) {
+          const balStr = (Math.floor((liveExtBal + 1e-12) * 100) / 100).toFixed(2);
+          addLog(`[SECURITY] Blocked bridge: Insufficient USDC on ${matchedChain?.name} (${balStr} < ${bridgeAmount} USDC)`);
+          setMessages((prev) => [...prev, {
+            role: 'assistant',
+            content: `⚠️ **Insufficient Balance on ${matchedChain?.name}:** Your wallet currently has **${balStr} USDC** on **${matchedChain?.name}**, which is insufficient to bridge **${bridgeAmount} USDC**.`,
+          }]);
+          return;
+        }
+
+        addLog(`[AGENT] Initiating inbound CCTP bridge: ${amount} USDC (${matchedChain?.name || destination} -> ${targetLabel})...`);
+        setBridgeModalData({
+          amount: String(amount),
+          fromChain: matchedChain,
+          toChain: arcChain,
+          token: srcToken,
+          receiverAddress: targetAddr,
+          targetWallet: wantsAgentTarget ? 'agent' : 'main',
+        });
+        setIsBridgeModalOpen(true);
+        return;
+      }
+
       const bridgeToken = getTokenBySymbol('USDC', chainId);
       const isWithinCap = isAutonomousMode && bridgeAmount <= remainingLimit;
 
       // ==========================================
-      // AUTONOMOUS MODE: ZERO-MODAL DIRECT CCTP EXECUTION
+      // AUTONOMOUS MODE: ZERO-POPUP CCTP EXECUTION VIA AGENT WALLET
       // ==========================================
       if (isWithinCap) {
+        if (!unlockedAgent?.sessionToken || !unlockedAgent?.address) {
+          addLog('[AGENT WALLET] Create or authorize your Circle Agent Wallet to run zero-popup bridges.');
+          openAgentModal(hasAgentKey ? 'unlock' : 'create');
+          return;
+        }
+
+        const agentUsdcBal = getAgentTokenBalance('USDC');
+        if (bridgeAmount > agentUsdcBal) {
+          addLog(`[AGENT WALLET] Insufficient Agent USDC (${agentUsdcBal.toFixed(4)} < ${bridgeAmount} USDC).`);
+          openAgentModal('fund');
+          return;
+        }
+
         setExecutingMsgIdx(msgIdx);
         addLog(`[AUTONOMOUS] Policy verified: ${bridgeAmount} <= ${remainingLimit.toFixed(2)} USDC cap.`);
-        addLog(`[AUTONOMOUS] Routing CCTP bridge (${arcChain?.name} -> ${matchedChain?.name || destination})...`);
+        addLog(`[AUTONOMOUS] Routing CCTP bridge via Circle Agent Wallet (${arcChain?.name} -> ${matchedChain?.name || destination})...`);
 
         try {
+          const cctpExecutor = createCircleAgentCctpExecutor({
+            ownerAddress: address,
+            agentAddress: unlockedAgent.address,
+            sessionToken: unlockedAgent.sessionToken,
+          });
           const result = await executeCctpBridge({
             amount: String(amount),
             fromChain: arcChain,
             toChain: matchedChain,
             token: bridgeToken,
-            userAddress: address,
+            userAddress: unlockedAgent.address,
             receiverAddress: address,
+            agentExecutor: cctpExecutor,
             switchChainAsync,
             onLog: (msg) => addLog(`[AUTONOMOUS] ${msg}`),
           });
@@ -656,25 +883,34 @@ export default function ArcAIPage() {
 
           setMessages(prev => [...prev, {
             role: 'assistant',
-            content: `⚡ **Autonomous Bridge Executed Successfully!**\n\nBridged **${amount} USDC** from ${networkName} to **${matchedChain?.name || destination}** via Circle CCTP within your Safe Cap policy.`,
+            content: `⚡ **Bridge Completed!**\n\nBridged **${amount} USDC** from ${networkName} to **${matchedChain?.name || destination}** via Circle CCTP.`,
             txHash: result?.burnTxHash,
             destTxHash: result?.receiveTxHash || '',
             destChainName: matchedChain?.name || destination,
-            destExplorerUrl: matchedChain?.explorer || ''
+            destExplorerUrl: matchedChain?.explorer || '',
           }]);
 
           refetchAllBalances();
         } catch (err) {
           console.error('[Autonomous Bridge Error]:', err);
-          const isUserRejection = err?.code === 4001 || err?.message?.toLowerCase().includes('rejected') || err?.message?.toLowerCase().includes('denied') || err?.message?.toLowerCase().includes('cancelled');
-          if (isUserRejection) {
-            addLog(`[AUTONOMOUS] Transaction cancelled by user in wallet.`);
-          } else {
-            addLog(`[AUTONOMOUS ERROR] ${err?.message?.slice(0, 60) || 'Failed to execute direct bridge.'}`);
+          if (err?.status === 401) {
+            clearCachedAgentSession(address);
+            setUnlockedAgent(null);
+            openAgentModal('unlock');
           }
+          addLog(`[AUTONOMOUS ERROR] ${err?.message?.slice(0, 60) || 'Failed to execute direct bridge.'}`);
         } finally {
           setExecutingMsgIdx(null);
         }
+        return;
+      }
+
+      if (bridgeAmount > currentUsdcBalance) {
+        addLog(`[SECURITY] Blocked bridge: Insufficient balance (${currentUsdcBalance.toFixed(4)} < ${bridgeAmount} USDC)`);
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: `⚠️ **Insufficient Balance:** Your wallet currently has **${currentUsdcBalance.toFixed(4)} USDC**, which is insufficient to bridge **${bridgeAmount} USDC**.`
+        }]);
         return;
       }
 
@@ -769,6 +1005,128 @@ export default function ArcAIPage() {
       navigate(`/invoice?amount=${encodeURIComponent(amount || '')}&currency=${encodeURIComponent(invoiceCurrency)}&client=${encodeURIComponent(clientName || '')}&desc=${encodeURIComponent(description || '')}`);
       return;
     }
+
+    if (actionDetails.action === 'UI_AGENT_FUND') {
+      const { amount, tokenSymbol, openModalOnly } = actionDetails.payload || {};
+      const fundAmt = Number(amount || 0);
+      if (!isAutonomousMode) setIsAutonomousMode(true);
+
+      if (!unlockedAgent?.address || !unlockedAgent?.sessionToken) {
+        addLog('[AGENT WALLET] Authorize or create your Circle Agent Wallet first.');
+        openAgentModal(hasAgentKey ? 'unlock' : 'create', { asset: tokenSymbol || null, amount: fundAmt > 0 ? fundAmt : null });
+        return;
+      }
+
+      if (openModalOnly || !(fundAmt > 0) || !tokenSymbol) {
+        openAgentModal('fund', { asset: tokenSymbol || null, amount: fundAmt > 0 ? fundAmt : null });
+        addLog(`[AGENT WALLET] Opening Deposit (${fundAmt || 'choose amount'} ${tokenSymbol || ''})...`.trim());
+        return;
+      }
+
+      const mainBal = getTokenBalance(tokenSymbol);
+      if (fundAmt > mainBal + 1e-12) {
+        addLog(`[SECURITY] Insufficient ${tokenSymbol} in Main Wallet.`);
+        openAgentModal('fund', { asset: tokenSymbol, amount: fundAmt });
+        return;
+      }
+
+      setExecutingMsgIdx(msgIdx);
+      addLog(`[AGENT WALLET] Sending ${fundAmt} ${tokenSymbol} from Main Wallet to Agent...`);
+      try {
+        const txHash = await fundAgentFromMainWallet({
+          mainAddress: address,
+          agentAddress: unlockedAgent.address,
+          amount: fundAmt,
+          tokenSymbol,
+          chainId,
+          switchChainAsync,
+        });
+        addLog(`[CONFIRMED] Deposited ${fundAmt} ${tokenSymbol} into Agent Wallet ✅`);
+        setExecutedActions(prev => new Set([...prev, msgIdx]));
+        try {
+          confetti({ particleCount: 70, spread: 60, origin: { y: 0.6 } });
+        } catch (_) {}
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: `⚡ **Deposit Completed!**\n\nAdded **${fundAmt} ${tokenSymbol}** from Main Wallet to your **Agent Wallet**.`,
+          txHash,
+        }]);
+        await refetchAllBalances();
+      } catch (err) {
+        const msg = err?.code === 4001 ? 'Signature cancelled in wallet.' : (err?.message || 'Failed to deposit to Agent.');
+        addLog(`[AGENT WALLET ERROR] ${msg.slice(0, 70)}`);
+      } finally {
+        setExecutingMsgIdx(null);
+      }
+      return;
+    }
+
+    if (actionDetails.action === 'UI_AGENT_WITHDRAW') {
+      const { amount, tokenSymbol, withdrawAll, openModalOnly } = actionDetails.payload || {};
+      const wAmt = Number(amount || 0);
+      if (!isAutonomousMode) setIsAutonomousMode(true);
+
+      if (!unlockedAgent?.sessionToken || !unlockedAgent?.address) {
+        addLog('[AGENT WALLET] Authorize your Agent Wallet session first.');
+        openAgentModal(hasAgentKey ? 'unlock' : 'create', { asset: tokenSymbol || null, amount: wAmt > 0 ? wAmt : null });
+        return;
+      }
+
+      if (openModalOnly || (!withdrawAll && (!(wAmt > 0) || !tokenSymbol))) {
+        openAgentModal('return', { asset: tokenSymbol || null, amount: wAmt > 0 ? wAmt : null });
+        addLog(`[AGENT WALLET] Opening Withdraw (${withdrawAll ? 'All' : `${wAmt || ''} ${tokenSymbol || ''}`})...`.trim());
+        return;
+      }
+
+      setExecutingMsgIdx(msgIdx);
+      try {
+        const res = await withdrawAgentToMainWallet({
+          ownerAddress: address,
+          sessionToken: unlockedAgent.sessionToken,
+          ...(withdrawAll ? {} : { tokenSymbol, amount: wAmt }),
+          chainId,
+          onLog: addLog,
+        });
+        addLog(`[CONFIRMED] Withdrew ${res.summary} to Main Wallet ✅`);
+        setExecutedActions(prev => new Set([...prev, msgIdx]));
+        try {
+          confetti({ particleCount: 70, spread: 60, origin: { y: 0.6 } });
+        } catch (_) {}
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: `💸 **Withdrawal Completed!**\n\nReturned **${res.summary}** from Agent Wallet to your **Main Wallet**.`,
+          txHash: res.primaryTxHash || res.txHashes?.[0] || undefined,
+        }]);
+        await refetchAllBalances();
+      } catch (err) {
+        if (err?.status === 401) {
+          clearCachedAgentSession(address);
+          setUnlockedAgent(null);
+          openAgentModal('unlock');
+        }
+        addLog(`[AGENT WALLET ERROR] ${err?.message?.slice(0, 70) || 'Failed to withdraw from Agent.'}`);
+      } finally {
+        setExecutingMsgIdx(null);
+      }
+      return;
+    }
+
+    if (actionDetails.action === 'UI_AGENT_SETUP') {
+      setIsAutonomousMode(true);
+      const targetView = unlockedAgent ? 'fund' : (hasAgentKey ? 'unlock' : 'create');
+      openAgentModal(targetView);
+      addLog('[AGENT WALLET] Opening Agent Wallet setup...');
+      return;
+    }
+
+    if (actionDetails.action === 'UI_AGENT_CAP') {
+      const { spendingLimit: reqCap } = actionDetails.payload || {};
+      if (!isAutonomousMode) setIsAutonomousMode(true);
+      setCustomLimitInput(reqCap ? String(reqCap) : String(spendingLimit));
+      setIsLimitModalOpen(true);
+      addLog('[POLICY] Opening Safe Cap configuration...');
+      return;
+    }
   };
 
   const suggestedPrompts = [
@@ -846,17 +1204,50 @@ export default function ArcAIPage() {
                 <span className="text-white font-bold">{networkName}</span>
               </div>
               <div className="flex justify-between items-center">
-                <span className="text-dark-muted font-medium">Agent Wallet</span>
-                <span className={`text-blue-400 font-mono bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20 ${isNotebook ? 'text-[9px]' : 'text-xs'}`}>
-                  {address ? `${address.slice(0,6)}...${address.slice(-4)}` : '0x0000...0000'}
+                <span className="text-dark-muted font-medium">
+                  {isAutonomousMode ? 'Agent Wallet' : 'Wallet'}
                 </span>
+                {!isConnected ? (
+                  <span className={`text-blue-400 font-mono bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20 ${isNotebook ? 'text-[9px]' : 'text-xs'}`}>
+                    0x0000...0000
+                  </span>
+                ) : isAutonomousMode ? (
+                  <button
+                    type="button"
+                    onClick={() => openAgentModal(unlockedAgent ? 'fund' : (hasAgentKey ? 'unlock' : 'create'))}
+                    className={`font-mono px-2 py-0.5 rounded border transition-all flex items-center gap-1 ${
+                      isNotebook ? 'text-[9px]' : 'text-xs'
+                    } ${
+                      unlockedAgent
+                        ? 'text-emerald-300 bg-emerald-500/10 border-emerald-500/30 hover:bg-emerald-500/20'
+                        : storedAgentAddr
+                          ? 'text-amber-300 bg-amber-500/10 border-amber-500/30 hover:bg-amber-500/20'
+                          : 'text-blue-400 bg-blue-500/10 border-blue-500/20 hover:bg-blue-500/20'
+                    }`}
+                  >
+                    {unlockedAgent ? (
+                      <>
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                        <span>{unlockedAgent.address.slice(0, 6)}...{unlockedAgent.address.slice(-4)}</span>
+                      </>
+                    ) : storedAgentAddr ? (
+                      <span>🔒 {storedAgentAddr.slice(0, 6)}...{storedAgentAddr.slice(-4)}</span>
+                    ) : (
+                      <span>Setup Agent</span>
+                    )}
+                  </button>
+                ) : (
+                  <span className={`text-blue-400 font-mono bg-blue-500/10 px-2 py-0.5 rounded border border-blue-500/20 ${isNotebook ? 'text-[9px]' : 'text-xs'}`}>
+                    {`${address.slice(0, 6)}...${address.slice(-4)}`}
+                  </span>
+                )}
               </div>
             </div>
           </div>
 
           {/* Active Modules */}
           <div className={`bg-dark-card border border-dark-border ${
-            isNotebook ? 'rounded-xl p-2.5 flex-1 min-h-0 flex flex-col justify-between' : 'rounded-3xl p-6 flex-1 flex flex-col justify-between'
+            isNotebook ? 'rounded-xl p-2.5 flex-1 min-h-0 flex flex-col' : 'rounded-3xl p-6 flex-1 flex flex-col'
           } shadow-2xl shrink-0`}>
             <h3 className={`${isNotebook ? 'text-[8px] mb-1.5' : 'text-xs mb-4'} font-black text-dark-muted uppercase tracking-widest`}>Active Modules</h3>
             <div className={`${isNotebook ? 'space-y-1.5 flex-1 flex flex-col justify-around' : 'space-y-3'}`}>
@@ -959,45 +1350,213 @@ export default function ArcAIPage() {
                       </span>
                     ))}
                   </div>
+
+                  {/* Interactive Visual Option Chips (with asset & network logos) */}
+                  {msg.role === 'assistant' && Array.isArray(msg.choices) && msg.choices.length > 0 && idx === messages.length - 1 && (
+                    <div className={`${isNotebook ? 'mt-2.5 gap-1.5' : 'mt-3 gap-2'} flex flex-wrap`}>
+                      {msg.choices.map((ch, cIdx) => {
+                        const toneMap = {
+                          emerald: 'bg-emerald-500/12 border-emerald-500/35 hover:border-emerald-400/75 text-emerald-200 hover:bg-emerald-500/20',
+                          blue: 'bg-blue-500/12 border-blue-500/35 hover:border-blue-400/75 text-blue-200 hover:bg-blue-500/20',
+                          cyan: 'bg-cyan-500/12 border-cyan-500/35 hover:border-cyan-400/75 text-cyan-200 hover:bg-cyan-500/20',
+                          orange: 'bg-orange-500/12 border-orange-500/35 hover:border-orange-400/75 text-orange-200 hover:bg-orange-500/20',
+                          amber: 'bg-amber-500/12 border-amber-500/35 hover:border-amber-400/75 text-amber-200 hover:bg-amber-500/20',
+                          purple: 'bg-purple-500/12 border-purple-500/35 hover:border-purple-400/75 text-purple-200 hover:bg-purple-500/20',
+                        };
+                        const toneCls = toneMap[ch.tone] || toneMap.blue;
+                        return (
+                          <button
+                            key={`${ch.label}-${cIdx}`}
+                            type="button"
+                            onClick={() => handleSend(ch.value || ch.label)}
+                            className={`flex items-center gap-2 ${isNotebook ? 'px-2.5 py-1.5 text-[11px] rounded-lg' : 'px-3 py-2 text-xs rounded-xl'} border font-bold transition-all active:scale-95 ${toneCls}`}
+                          >
+                            {ch.iconImg ? (
+                              <img src={ch.iconImg} alt={ch.label} className="w-4 h-4 rounded-full shrink-0" />
+                            ) : ch.emoji ? (
+                              <span className="text-sm leading-none shrink-0">{ch.emoji}</span>
+                            ) : null}
+                            <span className="truncate">{ch.label}</span>
+                            {ch.sublabel && (
+                              <span className="text-[10px] font-semibold opacity-75 shrink-0">{ch.sublabel}</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   
                   {/* Action Execution Button */}
                   {msg.action && msg.action.action !== 'SHOW_STATS' && (
                     <div className={`${isNotebook ? 'mt-2.5 pt-2.5' : 'mt-4 pt-4'} border-t border-dark-border/50`}>
                       {(() => {
-                        const sourceSym = msg.action.action === 'UI_PREPARE_BRIDGE' ? 'USDC' : (msg.action.payload?.from || 'USDC');
-                        const sourceBal = getTokenBalance(sourceSym);
-                        const isInsufficient = (msg.action.action === 'UI_PREPARE_SWAP' || msg.action.action === 'UI_PREPARE_BRIDGE') && 
-                          Number(msg.action.payload?.amount || 0) > sourceBal;
+                        const isThisExecuting = executingMsgIdx === idx;
+                        const isActionExecuted = executedActions.has(idx);
 
-                        if (isInsufficient) {
-                          const formattedSourceBal = sourceSym.toUpperCase() === 'CIRBTC'
-                            ? sourceBal.toFixed(6)
-                            : (sourceBal >= 0.01 ? (Math.floor(sourceBal * 100) / 100).toFixed(2) : sourceBal.toFixed(4));
-                          return (
-                            <div className={`w-full ${isNotebook ? 'py-1.5 px-3 text-[11px]' : 'py-2 px-3 text-xs'} bg-red-500/10 border border-red-500/30 text-red-400 font-bold rounded-xl flex items-center justify-between`}>
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <svg className="w-4 h-4 text-red-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                        const actType = msg.action.action;
+                        const isAgentWalletAction = actType === 'UI_AGENT_FUND' || actType === 'UI_AGENT_WITHDRAW' || actType === 'UI_AGENT_SETUP' || actType === 'UI_AGENT_CAP';
+                        if (isAgentWalletAction) {
+                          const p = msg.action.payload || {};
+                          if (isActionExecuted) {
+                            return (
+                              <div className={`w-full ${isNotebook ? 'py-2 text-xs' : 'py-2.5 text-sm'} bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 font-bold rounded-xl flex items-center justify-center gap-2`}>
+                                <svg className="w-4 h-4 text-emerald-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
                                 </svg>
-                                <span className="truncate">Insufficient Balance ({formattedSourceBal} {sourceSym})</span>
+                                <span>
+                                  {actType === 'UI_AGENT_WITHDRAW'
+                                    ? 'Withdrawn to Main Wallet'
+                                    : 'Added to Agent Wallet'}
+                                </span>
                               </div>
-                              <button
-                                onClick={refetchAllBalances}
-                                className="text-[10px] bg-red-500/20 hover:bg-red-500/30 text-red-300 px-2 py-0.5 rounded transition-all shrink-0 ml-1 flex items-center gap-1 active:scale-95"
-                                title="Refresh wallet balance"
-                              >
-                                <span>Refresh</span>
-                                <span>🔄</span>
-                              </button>
-                            </div>
+                            );
+                          }
+
+                          let agentBtnLabel = 'Open Agent Wallet ➔';
+                          let agentBtnGradient = 'from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-[0_0_15px_rgba(16,185,129,0.35)]';
+                          if (actType === 'UI_AGENT_FUND') {
+                            agentBtnLabel = p.openModalOnly
+                              ? 'Adjust Amount in Deposit ➔'
+                              : (p.amount && p.tokenSymbol ? `Deposit ${p.amount} ${p.tokenSymbol} to Agent ➔` : 'Open Deposit ➔');
+                          } else if (actType === 'UI_AGENT_WITHDRAW') {
+                            agentBtnGradient = 'from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 shadow-[0_0_15px_rgba(37,99,235,0.35)]';
+                            agentBtnLabel = p.openModalOnly
+                              ? 'Adjust Amount in Withdraw ➔'
+                              : p.withdrawAll
+                                ? 'Withdraw All from Agent ➔'
+                                : (p.amount && p.tokenSymbol ? `Withdraw ${p.amount} ${p.tokenSymbol} ➔` : 'Open Withdraw ➔');
+                          } else if (actType === 'UI_AGENT_SETUP') {
+                            agentBtnLabel = unlockedAgent ? 'Open Agent Wallet ➔' : (hasAgentKey ? 'Authorize Session ➔' : 'Create Agent Wallet ➔');
+                          } else if (actType === 'UI_AGENT_CAP') {
+                            agentBtnLabel = p.spendingLimit ? `Update Safe Cap (${p.spendingLimit} USDC) ➔` : 'Configure Safe Cap ➔';
+                          }
+
+                          return (
+                            <button
+                              type="button"
+                              disabled={isThisExecuting}
+                              onClick={() => executeAIAction(msg.action, idx)}
+                              className={`w-full ${isNotebook ? 'py-2 text-xs' : 'py-2.5 text-sm'} bg-gradient-to-r ${agentBtnGradient} text-white font-bold rounded-xl transition-all flex items-center justify-center gap-2 active:scale-[0.98] disabled:opacity-80`}
+                            >
+                              {isThisExecuting ? (
+                                <>
+                                  <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin shrink-0" />
+                                  <span>{actType === 'UI_AGENT_WITHDRAW' ? 'Withdrawing to Main...' : 'Sending to Agent...'}</span>
+                                </>
+                              ) : (
+                                <span>{agentBtnLabel}</span>
+                              )}
+                            </button>
                           );
                         }
 
                         const actionAmount = Number(msg.action.payload?.amount || 0);
+                        const sourceSym = msg.action.action === 'UI_PREPARE_BRIDGE' ? 'USDC' : (msg.action.payload?.from || 'USDC');
+                        const actionUsdValue = getSyncEstimatedUsdcValue(
+                          sourceSym,
+                          actionAmount,
+                          msg.action.payload?.usdcEquivalent
+                        );
+                        const isInboundBridge = msg.action.action === 'UI_PREPARE_BRIDGE' && msg.action.payload?.direction === 'inbound';
                         const isInvoiceAction = msg.action.action === 'UI_GENERATE_INVOICE';
-                        const isActionAutonomous = isAutonomousMode && (msg.action.action === 'UI_PREPARE_SWAP' || msg.action.action === 'UI_PREPARE_BRIDGE');
-                        const isWithinAutonomousCap = isActionAutonomous && actionAmount <= remainingLimit;
-                        const isOverCap = isActionAutonomous && actionAmount > remainingLimit;
+                        const isActionAutonomous = !isInboundBridge && isAutonomousMode && (msg.action.action === 'UI_PREPARE_SWAP' || msg.action.action === 'UI_PREPARE_BRIDGE');
+                        const isWithinAutonomousCap = isActionAutonomous && actionUsdValue !== null && actionUsdValue <= remainingLimit;
+                        const isOverCap = isActionAutonomous && (actionUsdValue === null || actionUsdValue > remainingLimit);
+                        const usesDedicatedAgent = isWithinAutonomousCap && (msg.action.action === 'UI_PREPARE_BRIDGE' || (msg.action.action === 'UI_PREPARE_SWAP' && isMainnet));
+
+                        if (!isActionExecuted && usesDedicatedAgent) {
+                          if (!unlockedAgent) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => openAgentModal(hasAgentKey ? 'unlock' : 'create')}
+                                className={`w-full ${isNotebook ? 'py-2 text-xs' : 'py-2.5 text-sm'} bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold rounded-xl transition-all flex items-center justify-center gap-2`}
+                              >
+                                <span>{hasAgentKey ? 'Authorize Session ➔' : 'Create Agent Wallet ➔'}</span>
+                              </button>
+                            );
+                          }
+
+                          const agentBal = getAgentTokenBalance(sourceSym);
+                          if (actionAmount > agentBal) {
+                            return (
+                              <div className="space-y-2">
+                                <div className={`w-full ${isNotebook ? 'py-1.5 px-3 text-[11px]' : 'py-2 px-3 text-xs'} bg-amber-500/10 border border-amber-500/30 text-amber-300 font-bold rounded-xl flex items-center justify-between gap-2`}>
+                                  <span className="truncate">Agent Balance low ({agentBal.toFixed(2)} {sourceSym})</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => openAgentModal('fund')}
+                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0"
+                                  >
+                                    Deposit ➔
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          }
+                        }
+
+                        if (!isActionExecuted && !usesDedicatedAgent && isInboundBridge) {
+                          const extDest = msg.action.payload?.destination;
+                          const extBalRaw = extDest && externalBalances && typeof externalBalances[extDest] === 'number'
+                            ? externalBalances[extDest]
+                            : null;
+                          if (extBalRaw !== null && actionAmount > extBalRaw + 1e-12) {
+                            const flooredExt = (Math.floor((extBalRaw + 1e-12) * 100) / 100).toFixed(2);
+                            return (
+                              <div className={`w-full ${isNotebook ? 'py-1.5 px-3 text-[11px]' : 'py-2 px-3 text-xs'} bg-red-500/10 border border-red-500/30 text-red-400 font-bold rounded-xl flex items-center justify-between`}>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <svg className="w-4 h-4 text-red-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                                  </svg>
+                                  <span className="truncate">Insufficient Balance ({flooredExt} USDC on {extDest})</span>
+                                </div>
+                                <button
+                                  onClick={refetchAllBalances}
+                                  className="text-[10px] bg-red-500/20 hover:bg-red-500/30 text-red-300 px-2 py-0.5 rounded transition-all shrink-0 ml-1 flex items-center gap-1 active:scale-95"
+                                  title="Refresh wallet balance"
+                                >
+                                  <span>Refresh</span>
+                                  <span>🔄</span>
+                                </button>
+                              </div>
+                            );
+                          }
+                        }
+
+                        if (!isActionExecuted && !usesDedicatedAgent && !isInboundBridge) {
+                          const sourceBal = getTokenBalance(sourceSym);
+                          const isInsufficient = (msg.action.action === 'UI_PREPARE_SWAP' || msg.action.action === 'UI_PREPARE_BRIDGE') &&
+                            actionAmount > sourceBal;
+
+                          if (isInsufficient) {
+                            const flooredStable = Math.floor((sourceBal + 1e-12) * 100) / 100;
+                            const flooredBtc = Math.floor((sourceBal + 1e-12) * 100000000) / 100000000;
+                            const formattedSourceBal = sourceSym.toUpperCase() === 'CIRBTC'
+                              ? (flooredBtc <= 0 ? '0.00' : flooredBtc.toFixed(8).replace(/0+$/, '').replace(/\.$/, ''))
+                              : flooredStable < 0.01
+                                ? '0.00'
+                                : flooredStable.toFixed(2);
+                            return (
+                              <div className={`w-full ${isNotebook ? 'py-1.5 px-3 text-[11px]' : 'py-2 px-3 text-xs'} bg-red-500/10 border border-red-500/30 text-red-400 font-bold rounded-xl flex items-center justify-between`}>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <svg className="w-4 h-4 text-red-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                                  </svg>
+                                  <span className="truncate">Insufficient Balance ({formattedSourceBal} {sourceSym})</span>
+                                </div>
+                                <button
+                                  onClick={refetchAllBalances}
+                                  className="text-[10px] bg-red-500/20 hover:bg-red-500/30 text-red-300 px-2 py-0.5 rounded transition-all shrink-0 ml-1 flex items-center gap-1 active:scale-95"
+                                  title="Refresh wallet balance"
+                                >
+                                  <span>Refresh</span>
+                                  <span>🔄</span>
+                                </button>
+                              </div>
+                            );
+                          }
+                        }
 
                         let buttonLabel = 'Confirm & Execute ➔';
                         let buttonGradient = 'from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 shadow-[0_0_15px_rgba(37,99,235,0.4)]';
@@ -1011,13 +1570,12 @@ export default function ArcAIPage() {
                         } else if (msg.action.action === 'UI_PREPARE_SWAP') {
                           buttonLabel = `Confirm & Swap (${msg.action.payload?.amount} ${msg.action.payload?.from || 'USDC'}) ➔`;
                         } else if (msg.action.action === 'UI_PREPARE_BRIDGE') {
-                          buttonLabel = `Confirm & Bridge (${msg.action.payload?.amount} USDC) ➔`;
+                          buttonLabel = isInboundBridge
+                            ? `Bridge ${msg.action.payload?.amount} USDC → ${msg.action.payload?.targetWallet === 'agent' ? 'Agent Wallet' : 'Main Wallet'} ➔`
+                            : `Confirm & Bridge (${msg.action.payload?.amount} USDC) ➔`;
                         } else if (isInvoiceAction) {
                           buttonLabel = `Open Invoice Generator ➔`;
                         }
-
-                        const isThisExecuting = executingMsgIdx === idx;
-                        const isActionExecuted = executedActions.has(idx);
 
                         return (
                           <div className="space-y-1.5">
@@ -1026,14 +1584,13 @@ export default function ArcAIPage() {
                                 <svg className="w-3.5 h-3.5 text-amber-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                                 </svg>
-                                <span>Exceeds Safe Cap ({actionAmount} &gt; {remainingLimit.toFixed(2)} USDC). Manual confirmation required.</span>
-                              </div>
-                            )}
-
-                            {isWithinAutonomousCap && !isActionExecuted && (
-                              <div className="flex items-center justify-between px-1 text-[10px] text-emerald-400 font-bold">
-                                <span>Approved by Security Policy</span>
-                                <span>Remaining cap after: {Math.max(0, remainingLimit - actionAmount).toFixed(2)} USDC</span>
+                                <span>
+                                  {actionUsdValue === null
+                                    ? `Unable to price ${sourceSym} in USD. Manual confirmation required.`
+                                    : sourceSym.toUpperCase() !== 'USDC'
+                                      ? `Exceeds Safe Cap (${actionAmount} ${sourceSym} ≈ ${actionUsdValue.toFixed(2)} > ${remainingLimit.toFixed(2)} USDC). Manual confirmation required.`
+                                      : `Exceeds Safe Cap (${actionAmount} > ${remainingLimit.toFixed(2)} USDC). Manual confirmation required.`}
+                                </span>
                               </div>
                             )}
 
@@ -1246,11 +1803,6 @@ export default function ArcAIPage() {
           } shadow-2xl shrink-0`}>
             <div className="flex items-center justify-between mb-1.5 xl:mb-3">
               <h3 className={`${isNotebook ? 'text-[8px]' : 'text-[10px]'} font-black text-dark-muted uppercase tracking-widest`}>Agent Mode</h3>
-              {!isConnected && (
-                <span className={`${isNotebook ? 'text-[7px]' : 'text-[8px]'} font-semibold text-amber-400/90 bg-amber-400/10 px-1.5 py-0.5 rounded border border-amber-400/20`}>
-                  Disconnected
-                </span>
-              )}
             </div>
 
             {/* Mode Toggle — single compact row */}
@@ -1281,6 +1833,9 @@ export default function ArcAIPage() {
                   }
                   setIsAutonomousMode(true);
                   addLog(`[MODE] Autonomous Mode active: Safe Cap ${remainingLimit.toFixed(2)} USDC.`);
+                  if (!unlockedAgent) {
+                    openAgentModal(hasAgentKey ? 'unlock' : 'create');
+                  }
                 }}
                 className={`flex-1 flex items-center justify-center gap-1.5 ${isNotebook ? 'py-1.5 px-1 rounded-lg' : 'py-2 px-2 rounded-xl'} border transition-all ${
                   isAutonomousMode && isConnected
@@ -1307,30 +1862,62 @@ export default function ArcAIPage() {
               </button>
             </div>
 
-            {/* Safe Cap — single row, only shown when connected AND Autonomous Mode is active */}
+            {/* Safe Cap & Quick Actions inside Agent Mode card */}
             {isAutonomousMode && isConnected && (
-              <button
-                onClick={() => {
-                  setCustomLimitInput(String(spendingLimit));
-                  setIsLimitModalOpen(true);
-                }}
-                className={`w-full flex items-center justify-between ${isNotebook ? 'mt-2 px-2.5 py-1.5 rounded-lg' : 'mt-3 px-3 py-2 rounded-xl'} bg-dark-input hover:bg-dark-border border border-emerald-500/25 hover:border-emerald-500/50 transition-all`}
-              >
-                <div className="flex items-center gap-2">
-                  <svg className={`${isNotebook ? 'w-2.5 h-2.5' : 'w-3.5 h-3.5'} text-emerald-400/60 shrink-0`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
-                  </svg>
-                  <span className={`${isNotebook ? 'text-[8px]' : 'text-[10px]'} font-semibold text-dark-muted uppercase tracking-wider`}>Safe Cap</span>
-                </div>
-                <div className="flex items-baseline gap-1" title={`Used: ${spentAmount.toFixed(2)} of ${spendingLimit.toFixed(0)} USDC`}>
-                  <span className={`${isNotebook ? 'text-xs' : 'text-sm'} font-black text-white`}>
-                    {spentAmount > 0 ? spentAmount.toFixed(2) : '0.00'}
-                  </span>
-                  <span className={`${isNotebook ? 'text-[7px]' : 'text-[9px]'} font-bold text-dark-muted`}>
-                    / {spendingLimit.toFixed(0)} USDC
-                  </span>
-                </div>
-              </button>
+              <div className={isNotebook ? 'mt-1.5 space-y-1.5' : 'mt-2.5 space-y-2'}>
+                {unlockedAgent ? (
+                  <>
+
+                    <button
+                      onClick={() => {
+                        setCustomLimitInput(String(spendingLimit));
+                        setIsLimitModalOpen(true);
+                      }}
+                      className={`w-full flex items-center justify-between ${isNotebook ? 'px-2.5 py-1.5 rounded-lg' : 'px-3 py-2 rounded-xl'} bg-dark-input hover:bg-dark-border border border-emerald-500/25 hover:border-emerald-500/50 transition-all`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <svg className={`${isNotebook ? 'w-2.5 h-2.5' : 'w-3.5 h-3.5'} text-emerald-400/60 shrink-0`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                        </svg>
+                        <span className={`${isNotebook ? 'text-[8px]' : 'text-[10px]'} font-semibold text-dark-muted uppercase tracking-wider`}>Safe Cap</span>
+                      </div>
+                      <div className="flex items-baseline gap-1" title={`Used: ${spentAmount.toFixed(2)} of ${spendingLimit.toFixed(0)} USDC`}>
+                        <span className={`${isNotebook ? 'text-xs' : 'text-sm'} font-black text-white`}>
+                          {spentAmount > 0 ? spentAmount.toFixed(2) : '0.00'}
+                        </span>
+                        <span className={`${isNotebook ? 'text-[7px]' : 'text-[9px]'} font-bold text-dark-muted`}>
+                          / {spendingLimit.toFixed(0)} USDC
+                        </span>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openAgentModal('fund')}
+                        className={`flex-1 ${isNotebook ? 'py-1 px-2 text-[9px] rounded-lg' : 'py-1.5 px-2.5 text-[11px] rounded-xl'} bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-bold transition-all`}
+                      >
+                        Deposit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openAgentModal('return')}
+                        className={`flex-1 ${isNotebook ? 'py-1 px-2 text-[9px] rounded-lg' : 'py-1.5 px-2.5 text-[11px] rounded-xl'} bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 text-blue-300 font-bold transition-all`}
+                      >
+                        Withdraw
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => openAgentModal(hasAgentKey ? 'unlock' : 'create')}
+                    className={`w-full ${isNotebook ? 'py-1.5 text-[9px] rounded-lg' : 'py-2 text-xs rounded-xl'} bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 font-bold transition-all`}
+                  >
+                    {hasAgentKey ? '🔒 Authorize Session' : '+ Create Agent Wallet'}
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -1431,7 +2018,7 @@ export default function ArcAIPage() {
           toChain={bridgeModalData.toChain}
           token={bridgeModalData.token}
           userAddress={address}
-          receiverAddress={address}
+          receiverAddress={bridgeModalData.receiverAddress || address}
           onComplete={handleBridgeSuccess}
         />
       )}
@@ -1444,6 +2031,52 @@ export default function ArcAIPage() {
             connect({ connector });
             setIsWalletModalOpen(false);
         }}
+      />
+
+      <AgentWalletModal
+        isOpen={isAgentModalOpen}
+        onClose={() => setIsAgentModalOpen(false)}
+        mainAddress={address}
+        mainUsdcBalance={currentUsdcBalance}
+        mainBalances={{
+          USDC: currentUsdcBalance,
+          EURC: currentEurcBalance,
+          cirBTC: currentCirbtcBalance,
+          USDT: currentUsdtBalance,
+        }}
+        tokenUsdRates={tokenUsdRates}
+        chainId={chainId}
+        networkName={networkName}
+        switchChainAsync={switchChainAsync}
+        hasKeystore={hasAgentKey}
+        storedAgentAddress={storedAgentAddr}
+        unlockedAgent={unlockedAgent}
+        agentBalances={agentBalances}
+        initialSection={agentModalSection}
+        initialAsset={agentModalAsset}
+        initialAmount={agentModalAmount}
+        explorerUrl={explorerUrl}
+        onTxCompleted={({ type, amount, symbol, txHash }) => {
+          if (!txHash) return;
+          const content = type === 'withdraw'
+            ? `💸 **Withdrawal Completed!**\n\nReturned **${amount} ${symbol}** from Agent Wallet to your **Main Wallet**.`
+            : `⚡ **Deposit Completed!**\n\nAdded **${amount} ${symbol}** from Main Wallet to your **Agent Wallet**.`;
+          setMessages(prev => [...prev, { role: 'assistant', content, txHash }]);
+        }}
+        onAgentUnlocked={(unlocked, isNew = false) => {
+          setUnlockedAgent(unlocked);
+          setHasAgentKey(true);
+          setStoredAgentAddr(unlocked.address);
+          if (isNew) setSpentAmount(0);
+          refreshAgentBalances(unlocked.address);
+        }}
+        onAgentLocked={() => {
+          clearCachedAgentSession(address);
+          setUnlockedAgent(null);
+          addLog('[AGENT WALLET] Session locked.');
+        }}
+        onRefreshBalances={refetchAllBalances}
+        onLog={addLog}
       />
 
       {/* Policy Engine / Spending Cap Modal */}

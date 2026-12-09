@@ -3,7 +3,9 @@ import {
   UNISWAP_V3_ROUTER_ARC,
   UNISWAP_V3_QUOTER_ARC,
 } from '../config/constants';
+import { getTokenBySymbol } from '../config/tokens';
 import { ERC20_ABI } from './abis';
+import { toRaw } from './chainUtils';
 
 const ARC_RPC_URLS = [
   'https://rpc.mainnet.arc.io',
@@ -223,5 +225,84 @@ export function buildUniswapSwapTx({
     to: UNISWAP_V3_ROUTER_ARC,
     data,
     value: '0x0'
+  };
+}
+
+const SPOT_PAIR_MAP = {
+  EURC: 'EUR-USD',
+  CIRBTC: 'BTC-USD',
+};
+
+async function fetchSpotRateInUsd(symUpper) {
+  const pair = SPOT_PAIR_MAP[symUpper];
+  if (!pair) return null;
+  try {
+    const res = await fetch(`https://api.coinbase.com/v2/prices/${pair}/spot`, {
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const rate = Number(json?.data?.amount);
+    return Number.isFinite(rate) && rate > 0 ? rate : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Estimates the real USDC-equivalent value of an asset amount using Arc Mainnet Uniswap V3 pools
+ * with live Coinbase spot fallback (fail-closed if neither source is available).
+ */
+export async function estimateAssetValueInUsdc({ symbol, amount, chainId = 5042 }) {
+  const numAmt = Number(amount || 0);
+  if (!Number.isFinite(numAmt) || numAmt <= 0) {
+    return { usdcValue: 0, priced: true, source: 'zero' };
+  }
+
+  const symUpper = String(symbol || 'USDC').toUpperCase();
+  if (symUpper === 'USDC' || symUpper === 'USDT') {
+    return { usdcValue: numAmt, priced: true, source: '1:1' };
+  }
+
+  if (Number(chainId) === 5042) {
+    const tokenIn = getTokenBySymbol(symUpper, 5042);
+    const usdcOut = getTokenBySymbol('USDC', 5042);
+    if (tokenIn?.address && usdcOut?.address) {
+      const rawIn = toRaw(numAmt, tokenIn.decimals || 6);
+      const quote = await fetchUniswapArcQuote({
+        tokenIn,
+        tokenOut: usdcOut,
+        amountInRaw: rawIn,
+        slippage: 0.5,
+      });
+      const quotedOut = Number(quote?.amountOutFormatted || 0);
+      if (Number.isFinite(quotedOut) && quotedOut > 0) {
+        return { usdcValue: quotedOut, priced: true, source: 'uniswap_arc' };
+      }
+    }
+  }
+
+  const spotRate = await fetchSpotRateInUsd(symUpper);
+  if (spotRate !== null) {
+    return { usdcValue: numAmt * spotRate, priced: true, source: 'spot' };
+  }
+
+  return { usdcValue: null, priced: false, source: 'unavailable' };
+}
+
+/**
+ * Fetches 1-unit USDC reference prices for non-USD supported tokens on the active network.
+ */
+export async function fetchLiveTokenUsdRates(chainId = 5042) {
+  const [eurcRes, cirbtcRes] = await Promise.all([
+    estimateAssetValueInUsdc({ symbol: 'EURC', amount: 1, chainId }),
+    estimateAssetValueInUsdc({ symbol: 'cirBTC', amount: 0.001, chainId }),
+  ]);
+
+  return {
+    USDC: 1,
+    USDT: 1,
+    EURC: eurcRes?.priced && eurcRes.usdcValue > 0 ? eurcRes.usdcValue : null,
+    cirBTC: cirbtcRes?.priced && cirbtcRes.usdcValue > 0 ? cirbtcRes.usdcValue * 1000 : null,
   };
 }

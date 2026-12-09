@@ -42,9 +42,9 @@ export default async function handler(req, res) {
             8453:     'https://mainnet.base.org',                    // Base Mainnet
             42161:    'https://arb1.arbitrum.io/rpc',                // Arbitrum One
             10:       'https://mainnet.optimism.io',                 // Optimism Mainnet
-            1:        'https://eth.llamarpc.com',                    // Ethereum Mainnet
-            137:      'https://polygon-rpc.com',                     // Polygon PoS
-            5042:     'https://5042.rpc.thirdweb.com',               // Arc Mainnet
+            1:        'https://ethereum-rpc.publicnode.com',         // Ethereum Mainnet
+            137:      'https://polygon-bor-rpc.publicnode.com',      // Polygon PoS
+            5042:     'https://rpc.mainnet.arc.io',                  // Arc Mainnet
         };
 
         const chainIdNum = Number(destinationChainId);

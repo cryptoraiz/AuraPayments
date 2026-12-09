@@ -12,8 +12,8 @@ export const arcMainnet = {
     symbol: 'USDC',
   },
   rpcUrls: {
-    default: { http: ['https://5042.rpc.thirdweb.com', 'https://rpc.mainnet.arc.io'] },
-    public: { http: ['https://5042.rpc.thirdweb.com', 'https://rpc.mainnet.arc.io'] },
+    default: { http: ['https://rpc.mainnet.arc.io', 'https://5042.rpc.thirdweb.com'] },
+    public: { http: ['https://rpc.mainnet.arc.io', 'https://5042.rpc.thirdweb.com'] },
   },
   blockExplorers: {
     default: { name: 'Arc Explorer', url: 'https://explorer.arc.io' },
@@ -66,8 +66,8 @@ export const config = createConfig({
   transports: {
     // Arc Mainnet transport with resilient fallback
     [arcMainnet.id]: fallback([
-      http('https://5042.rpc.thirdweb.com'),
       http('https://rpc.mainnet.arc.io'),
+      http('https://5042.rpc.thirdweb.com'),
     ]),
 
     // Arc Testnet transport with resilient fallback

@@ -16,19 +16,361 @@ export default async function handler(req, res) {
     return handleAgentChat(req, res);
 }
 
+function damerauLevenshtein(a, b) {
+    const la = a.length;
+    const lb = b.length;
+    const dp = Array.from({ length: la + 1 }, () => new Array(lb + 1).fill(0));
+    for (let i = 0; i <= la; i++) dp[i][0] = i;
+    for (let j = 0; j <= lb; j++) dp[0][j] = j;
+    for (let i = 1; i <= la; i++) {
+        for (let j = 1; j <= lb; j++) {
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+            if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+                dp[i][j] = Math.min(dp[i][j], dp[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    return dp[la][lb];
+}
+
+const TYPO_SHORT_ALIASES = {
+    sawp: 'swap',
+    swpa: 'swap',
+    swp: 'swap',
+    udsc: 'USDC',
+    uscd: 'USDC',
+    ucdc: 'USDC',
+    usdx: 'USDC',
+    eruc: 'EURC',
+    euc: 'EURC',
+    ustd: 'USDT',
+    cibtc: 'cirBTC',
+    crbtc: 'cirBTC',
+    cirbct: 'cirBTC',
+    bse: 'Base',
+    pont: 'ponte',
+    trca: 'troca',
+    saqu: 'saque',
+    sado: 'saldo',
+    slado: 'saldo',
+    sadlo: 'saldo',
+    sldo: 'saldo',
+    agnt: 'agente',
+};
+
+const TYPO_CANONICAL_WORDS = [
+    'abastecer', 'carregar', 'recarregar', 'depositar', 'deposito',
+    'retirar', 'sacar', 'saque', 'devolver', 'resgatar',
+    'trocar', 'troca', 'ponte', 'transferir', 'trazer',
+    'fatura', 'cobranca', 'saldo', 'saldos', 'carteira',
+    'principal', 'agente', 'autonomo', 'limite',
+    'supply', 'deposit', 'withdraw', 'bridge', 'transfer',
+    'balance', 'balances', 'invoice', 'wallet', 'autonomous', 'agent',
+    'USDC', 'EURC', 'USDT', 'cirBTC',
+    'Base', 'Arbitrum', 'Optimism', 'Ethereum', 'Polygon', 'Sepolia',
+];
+
+const TYPO_STOPWORDS = new Set([
+    'para', 'como', 'quero', 'fazer', 'mais', 'menos', 'muito', 'tudo', 'nada',
+    'nome', 'valor', 'conta', 'pode', 'saber', 'hoje', 'onde', 'aqui', 'agora',
+    'antes', 'depois', 'entre', 'sobre', 'favor', 'obrigado', 'valeu', 'amigo',
+    'casa', 'caro', 'cada', 'pote', 'toca', 'cara', 'boca', 'fala', 'paga', 'pagar',
+    'meu', 'minha', 'seus', 'suas', 'esse', 'essa', 'este', 'esta', 'isso',
+    'from', 'with', 'this', 'that', 'have', 'your', 'want', 'make', 'into', 'main',
+    'send', 'more', 'less', 'help', 'what', 'when', 'need', 'just', 'only',
+    'pizza', 'futebol', 'clima', 'tempo', 'filme', 'musica', 'receita', 'banco',
+]);
+
+function resolveWordTypo(rawWord, wordIdx = 0) {
+    if (!rawWord || rawWord.length < 3) return rawWord;
+    if (/^(?:0x[a-f0-9]+|\d+([.,]\d+)?)$/i.test(rawWord)) return rawWord;
+    const stripped = rawWord.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const lower = stripped.toLowerCase();
+    if (TYPO_STOPWORDS.has(lower)) return rawWord;
+    if (TYPO_SHORT_ALIASES[lower]) return TYPO_SHORT_ALIASES[lower];
+    if (lower.length < 4) return rawWord;
+
+    // Preserve mid-sentence TitleCase proper nouns (e.g., client names in invoices) unless long & unambiguous
+    if (wordIdx > 0 && lower.length <= 6 && /^[A-Z]/.test(rawWord)) return rawWord;
+
+    // If already exact match to a canonical word, keep canonical form (or original if valid)
+    const exactMatch = TYPO_CANONICAL_WORDS.find((w) => w.toLowerCase() === lower);
+    if (exactMatch) return exactMatch;
+
+    let bestTarget = null;
+    let bestDist = Infinity;
+
+    for (const target of TYPO_CANONICAL_WORDS) {
+        const tLower = target.toLowerCase();
+        const maxLen = Math.max(lower.length, tLower.length);
+        if (Math.abs(lower.length - tLower.length) > 2) continue;
+
+        const maxAllowed = maxLen >= 7 ? 2 : 1;
+        const dist = damerauLevenshtein(lower, tLower);
+        if (dist > maxAllowed) continue;
+
+        if (maxLen <= 5 && lower[0] !== tLower[0]) continue;
+        if (maxLen === 6 && dist > 1) continue;
+        if (maxLen >= 7 && dist === 2 && lower[0] !== tLower[0]) continue;
+
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestTarget = target;
+        }
+    }
+
+    return bestTarget || rawWord;
+}
+
+function normalizeUserTypos(text) {
+    if (!text || typeof text !== 'string') return text;
+    if (/https?:\/\//i.test(text)) return text;
+    let idx = 0;
+    return text.replace(/[A-Za-zÀ-ÿ0-9]+/g, (word) => {
+        const res = resolveWordTypo(word, idx);
+        idx += 1;
+        return res;
+    });
+}
+
 function detectPortuguese(messages, extraPattern = null) {
     const joined = (messages || []).map(m => m.content || '').join(' ');
-    const baseRegex = /\b(troca|trocar|quero|gostaria|preciso|muda|mudar|dolar|dólar|pra|para|por|ativo|qual|saldo|rede|enviar|ponte|fatura|cobran[cç]a|cliente|pool|rendimento|liquidez|ajuda|ol[aá]|bom|boa|carteira|quanto|euro)\b/i;
-    if (baseRegex.test(joined)) return true;
-    return extraPattern ? extraPattern.test(joined) : false;
+    const normalizedJoined = normalizeUserTypos(joined);
+    const baseRegex = /\b(troca|trocar|quero|gostaria|preciso|muda|mudar|dolar|dólar|pra|para|por|ativo|qual|saldo|rede|enviar|ponte|fatura|cobran[cç]a|cliente|pool|rendimento|liquidez|ajuda|ol[aá]|bom|boa|carteira|quanto|euro|depositar|dep[oó]sito|retirar|sacar|saque|mostre|mostrar|tenho|fundos|agente|limite|teto|aut[oô]nomo|abastecer|trazer|colocar|carregar|recarregar|devolver)\b/i;
+    if (baseRegex.test(joined) || baseRegex.test(normalizedJoined)) return true;
+    return extraPattern ? (extraPattern.test(joined) || extraPattern.test(normalizedJoined)) : false;
 }
+
+const TOKEN_VISUAL_META = {
+    USDC: { iconImg: '/tokens/usdc.svg', tone: 'blue' },
+    EURC: { iconImg: '/tokens/eurc.svg', tone: 'cyan' },
+    cirBTC: { iconImg: '/cirbtc.svg', tone: 'orange' },
+    USDT: { iconImg: '/tokens/usdt.svg', tone: 'emerald' },
+};
+
+const NETWORK_VISUAL_META = {
+    'Base': { iconImg: '/chains/base.svg', tone: 'blue' },
+    'Base Sepolia': { iconImg: '/chains/base.svg', tone: 'blue' },
+    'Arbitrum One': { iconImg: '/chains/arbitrum.svg', tone: 'cyan' },
+    'Arbitrum Sepolia': { iconImg: '/chains/arbitrum.svg', tone: 'cyan' },
+    'Optimism': { iconImg: '/chains/optimism.svg', tone: 'amber' },
+    'Optimism Sepolia': { iconImg: '/chains/optimism.svg', tone: 'amber' },
+    'Ethereum': { iconImg: '/chains/ethereum.svg', tone: 'purple' },
+    'Ethereum Sepolia': { iconImg: '/chains/ethereum.svg', tone: 'purple' },
+    'Polygon': { iconImg: '/chains/polygon.svg', tone: 'purple' },
+};
+
+function buildTokenChoices(symbols, balances = null, valuePrefix = '') {
+    const mapped = (symbols || []).map((sym) => {
+        const meta = TOKEN_VISUAL_META[sym] || { iconImg: '/tokens/usdc.svg', tone: 'blue' };
+        const rawBal = balances ? Number(balances[sym] ?? 0) : null;
+        const minUnit = sym === 'cirBTC' ? 10000000 : 100;
+        const hasBal = rawBal !== null && Number.isFinite(rawBal) && Math.floor((rawBal + 1e-12) * minUnit) >= 1;
+        const sublabel = balances ? formatBalanceForDisplay(rawBal ?? 0, sym) : null;
+        return {
+            label: sym,
+            sublabel,
+            value: valuePrefix ? `${valuePrefix} ${sym}`.trim() : sym,
+            iconImg: meta.iconImg,
+            tone: meta.tone,
+            _hasBal: hasBal,
+        };
+    });
+    if (balances) {
+        mapped.sort((a, b) => Number(b._hasBal) - Number(a._hasBal));
+    }
+    return mapped.map(({ _hasBal, ...item }) => item);
+}
+
+function buildNetworkChoices(isTestnet = false, valuePrefix = '', externalBalances = null) {
+    const networks = isTestnet
+        ? ['Base Sepolia', 'Arbitrum Sepolia', 'Optimism Sepolia', 'Ethereum Sepolia']
+        : ['Base', 'Arbitrum One', 'Optimism', 'Ethereum', 'Polygon'];
+    const mapped = networks.map((net) => {
+        const meta = NETWORK_VISUAL_META[net] || { iconImg: '/chains/base.svg', tone: 'blue' };
+        const rawBal = externalBalances && typeof externalBalances[net] === 'number'
+            ? Number(externalBalances[net])
+            : null;
+        const hasBal = rawBal !== null && Number.isFinite(rawBal) && Math.floor((rawBal + 1e-12) * 100) >= 1;
+        return {
+            label: net,
+            sublabel: rawBal !== null ? `${formatBalanceForDisplay(rawBal, 'USDC')} USDC` : undefined,
+            value: valuePrefix ? `${valuePrefix} ${net}`.trim() : net,
+            iconImg: meta.iconImg,
+            tone: meta.tone,
+            _hasBal: hasBal,
+        };
+    });
+    if (externalBalances && Object.keys(externalBalances).length > 0) {
+        mapped.sort((a, b) => Number(b._hasBal) - Number(a._hasBal));
+    }
+    return mapped.map(({ _hasBal, ...item }) => item);
+}
+
+function buildSupplyWalletResponse({ tokenHint = null, targetWallet = null, userAddress = null, mainBalances = {}, externalBalances = null, agentInfo = null, activeNetwork = 'Arc Mainnet', isMainnet = true, isTestnet = false, isPt = false }) {
+    const shortMain = userAddress ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : null;
+    const shortAgent = agentInfo?.address ? `${agentInfo.address.slice(0, 6)}...${agentInfo.address.slice(-4)}` : null;
+    const tokenSuffix = tokenHint ? ` ${tokenHint}` : '';
+
+    // Step 1: If user has an Agent Wallet and hasn't specified WHICH wallet to fund, ask clearly first!
+    if (!targetWallet && agentInfo?.exists) {
+        return {
+            content: isPt
+                ? `💳 **Qual carteira** você quer abastecer?`
+                : `💳 **Which wallet** would you like to fund?`,
+            action: null,
+            choices: [
+                {
+                    iconImg: '/chains/arc.svg',
+                    label: 'Main Wallet',
+                    sublabel: shortMain || activeNetwork,
+                    value: isPt ? `abastecer${tokenSuffix} minha Main Wallet` : `fund${tokenSuffix} my Main Wallet`,
+                    tone: 'blue',
+                },
+                {
+                    iconImg: '/chains/arc.svg',
+                    label: 'Agent Wallet',
+                    sublabel: shortAgent || 'Circle Agent',
+                    value: isPt ? `abastecer${tokenSuffix} minha Agent Wallet` : `fund${tokenSuffix} my Agent Wallet`,
+                    tone: 'emerald',
+                },
+            ],
+        };
+    }
+
+    // Step 2A: Funding Main Wallet -> only makes sense via inbound CCTP Bridge from another network
+    if (targetWallet === 'main') {
+        return buildInboundBridgeResponse({
+            amount: null,
+            sourceNetwork: null,
+            targetWallet: 'main',
+            userAddress,
+            externalBalances,
+            agentInfo,
+            activeNetwork,
+            isTestnet,
+            isPt,
+        });
+    }
+
+    // Step 2B: Funding Agent Wallet (or single wallet when no Agent exists) -> ask source (Main Wallet on Arc vs Bridge CCTP)
+    const mainSummary = getFundedAssetsSummary(mainBalances, isMainnet);
+    const destLabel = targetWallet === 'agent' || agentInfo?.exists ? 'Agent Wallet' : 'Main Wallet';
+    const addrTag = destLabel === 'Agent Wallet' && shortAgent ? ` (${shortAgent})` : '';
+
+    const content = isPt
+        ? `💳 **Como você quer abastecer sua ${destLabel}${addrTag}?**`
+        : `💳 **How would you like to fund your ${destLabel}${addrTag}?**`;
+
+    const choices = [];
+    if (destLabel === 'Agent Wallet' || agentInfo?.exists) {
+        choices.push({
+            iconImg: '/chains/arc.svg',
+            label: isPt ? 'Da Main Wallet' : 'From Main Wallet',
+            sublabel: mainSummary.plainText,
+            value: isPt
+                ? `depositar${tokenSuffix} na carteira do agente`
+                : `deposit${tokenSuffix} to agent wallet`,
+            tone: 'emerald',
+        });
+    }
+    choices.push({
+        iconImg: '/tokens/usdc.svg',
+        label: isPt ? `De Outra Rede → ${destLabel}` : `From Other Networks → ${destLabel}`,
+        sublabel: 'Bridge CCTP',
+        value: destLabel === 'Agent Wallet'
+            ? (isPt ? 'trazer USDC de outra rede para a Agent Wallet' : 'bring USDC from another network to Agent Wallet')
+            : (isPt ? 'trazer USDC de outra rede para a Main Wallet' : 'bring USDC from another network to Main Wallet'),
+        tone: 'blue',
+    });
+
+    return { content, action: null, choices };
+}
+
+function buildInboundBridgeResponse({ amount = null, sourceNetwork = null, targetWallet = 'main', userAddress = null, externalBalances = null, agentInfo = null, activeNetwork = 'Arc Mainnet', isTestnet = false, isPt = false }) {
+    const resolvedTarget = targetWallet === 'agent' && agentInfo?.address ? 'agent' : 'main';
+    const walletLabel = resolvedTarget === 'agent' ? 'Agent Wallet' : 'Main Wallet';
+    const targetAddr = resolvedTarget === 'agent' ? agentInfo?.address : userAddress;
+    const shortAddr = targetAddr ? `${targetAddr.slice(0, 6)}...${targetAddr.slice(-4)}` : null;
+
+    if (!sourceNetwork) {
+        return {
+            content: isPt
+                ? `🌉 **De qual rede** quer trazer USDC para abastecer sua **${walletLabel}**${shortAddr ? ` (${shortAddr})` : ''}?`
+                : `🌉 **Which network** do you want to bring USDC from into your **${walletLabel}**${shortAddr ? ` (${shortAddr})` : ''}?`,
+            action: null,
+            choices: buildNetworkChoices(isTestnet, '', externalBalances),
+        };
+    }
+
+    const knownSrcBal = externalBalances && typeof externalBalances[sourceNetwork] === 'number'
+        ? Number(externalBalances[sourceNetwork])
+        : null;
+    const formattedSrcBal = knownSrcBal !== null ? formatBalanceForDisplay(knownSrcBal, 'USDC') : null;
+
+    if (knownSrcBal !== null && knownSrcBal < 0.01) {
+        return {
+            content: isPt
+                ? `⚠️ Sua **Main Wallet** está com **${formattedSrcBal} USDC** na rede **${sourceNetwork}**.\n\nEscolha outra rede com saldo disponível ou envie USDC para lá antes de fazer a ponte:`
+                : `⚠️ Your **Main Wallet** currently has **${formattedSrcBal} USDC** on **${sourceNetwork}**.\n\nChoose another network with available balance or deposit USDC there first:`,
+            action: null,
+            choices: buildNetworkChoices(isTestnet, '', externalBalances),
+        };
+    }
+
+    const numAmt = Number(amount || 0);
+    if (!Number.isFinite(numAmt) || numAmt <= 0) {
+        return {
+            content: isPt
+                ? `💵 ${formattedSrcBal ? `Sua carteira tem **${formattedSrcBal} USDC** na **${sourceNetwork}**.\n\n• ` : ''}Quanto de **USDC** deseja trazer de **${sourceNetwork}** para sua **${walletLabel}**?`
+                : `💵 ${formattedSrcBal ? `Your wallet has **${formattedSrcBal} USDC** on **${sourceNetwork}**.\n\n• ` : ''}How much **USDC** would you like to bring from **${sourceNetwork}** into your **${walletLabel}**?`,
+            action: null,
+            choices: [
+                { iconImg: '/tokens/usdc.svg', label: '10 USDC', value: '10', tone: 'blue' },
+                { iconImg: '/tokens/usdc.svg', label: '50 USDC', value: '50', tone: 'blue' },
+                { iconImg: '/tokens/usdc.svg', label: '100 USDC', value: '100', tone: 'blue' },
+            ],
+        };
+    }
+
+    if (knownSrcBal !== null && numAmt > knownSrcBal + 1e-12) {
+        return {
+            content: isPt
+                ? `⚠️ Saldo insuficiente na **${sourceNetwork}**: você tem **${formattedSrcBal} USDC**, que é menor que **${numAmt} USDC**.\n\nInforme um valor menor ou escolha outra rede.`
+                : `⚠️ Insufficient balance on **${sourceNetwork}**: you have **${formattedSrcBal} USDC**, which is less than **${numAmt} USDC**.\n\nEnter a smaller amount or pick another network.`,
+            action: null,
+            choices: buildNetworkChoices(isTestnet, '', externalBalances),
+        };
+    }
+
+    return {
+        content: isPt
+            ? `🌉 **Ponte para ${walletLabel} Pronta:**\n\n• **Origem:** ${sourceNetwork}\n• **Destino:** ${walletLabel}${shortAddr ? ` (${shortAddr})` : ''} na ${activeNetwork}\n• **Valor:** ${numAmt} USDC\n\nClique abaixo para confirmar na sua carteira:`
+            : `🌉 **Bridge to ${walletLabel} Ready:**\n\n• **From:** ${sourceNetwork}\n• **To:** ${walletLabel}${shortAddr ? ` (${shortAddr})` : ''} on ${activeNetwork}\n• **Amount:** ${numAmt} USDC\n\nClick below to review and confirm:`,
+        action: {
+            action: 'UI_PREPARE_BRIDGE',
+            payload: {
+                amount: numAmt,
+                destination: sourceNetwork,
+                direction: 'inbound',
+                targetWallet: resolvedTarget,
+                network: activeNetwork,
+                isAutonomous: false,
+            },
+        },
+        choices: null,
+    };
+}
+
+const TOKEN_WORD_PATTERN = 'usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc|circle\\s*btc|circle\\s*bitcoin|dol|dolar|dólar|dolares|dólares|dollars|dollar|usd|euro|euros|eur|tether';
 
 function normalizeTokenSymbol(raw) {
     if (!raw || typeof raw !== 'string') return null;
     const lower = raw.trim().toLowerCase();
-    if (/^(?:cirbtc|circle\s*btc|circle\s*bitcoin|btc|bitcoin)$/i.test(lower)) return 'cirBTC';
-    if (/^(?:eurc|euro|euros|eur)$/i.test(lower)) return 'EURC';
-    if (/^(?:usdc|dol|dolar|dólar|dolares|dólares|dollars|dollar|usd)$/i.test(lower)) return 'USDC';
+    if (/^(?:cirbtc|cibtc|circle\s*btc|circle\s*bitcoin|btc|bitcoin)$/i.test(lower)) return 'cirBTC';
+    if (/^(?:eurc|eruc|euro|euros|eur)$/i.test(lower)) return 'EURC';
+    if (/^(?:usdc|udsc|uscd|dol|dolar|dólar|dolares|dólares|dollars|dollar|usd)$/i.test(lower)) return 'USDC';
     if (/^(?:usdt|tether)$/i.test(lower)) return 'USDT';
     return null;
 }
@@ -51,17 +393,294 @@ function getBalanceForToken(balances, symbol) {
 
 function formatBalanceForDisplay(amount, symbol) {
     const norm = normalizeTokenSymbol(symbol) || 'USDC';
-    return Number(amount || 0).toFixed(norm === 'cirBTC' ? 6 : 4);
+    const num = Number(amount || 0);
+    if (norm === 'cirBTC') {
+        if (!Number.isFinite(num) || num <= 0) return '0.00000000';
+        const floored8 = Math.floor((num + 1e-12) * 100000000) / 100000000;
+        if (floored8 <= 0) return '0.00000000';
+        if (floored8 < 1) return floored8.toFixed(8);
+        return floored8.toFixed(8).replace(/(\.\d{4,}?)0+$/, '$1');
+    }
+    if (!Number.isFinite(num) || num <= 0) return '0.00';
+    const floored2 = Math.floor((num + 1e-12) * 100) / 100;
+    return floored2 < 0.01 ? '0.00' : floored2.toFixed(2);
+}
+
+function getFundedAssetsSummary(balances, isMainnet = true) {
+    const symbols = isMainnet ? ['USDC', 'EURC', 'cirBTC'] : ['USDC', 'EURC', 'USDT', 'cirBTC'];
+    const funded = symbols
+        .map((sym) => {
+            const val = Number(balances?.[sym] ?? 0);
+            const minUnit = sym === 'cirBTC' ? 10000000 : 100;
+            if (!Number.isFinite(val) || Math.floor((val + 1e-12) * minUnit) < 1) return null;
+            return { symbol: sym, balance: val, formatted: formatBalanceForDisplay(val, sym) };
+        })
+        .filter(Boolean);
+    const listText = funded.length > 0
+        ? funded.map((a) => `**${a.formatted} ${a.symbol}**`).join(', ')
+        : '**0.00 USDC**';
+    const plainText = funded.length > 0
+        ? funded.map((a) => `${a.formatted} ${a.symbol}`).join(', ')
+        : '0.00 USDC';
+    return { funded, listText, plainText };
+}
+
+function resolveAgentWalletContext(agentWalletRaw, isMainnet = true) {
+    const raw = agentWalletRaw || {};
+    const balSrc = raw.balances || {};
+    const balances = {
+        USDC: Number(balSrc.USDC ?? 0),
+        EURC: Number(balSrc.EURC ?? 0),
+        cirBTC: Number(balSrc.cirBTC ?? balSrc.CIRBTC ?? 0),
+        ...(isMainnet ? {} : { USDT: Number(balSrc.USDT ?? 0) }),
+    };
+    return {
+        exists: Boolean(raw.exists || raw.address),
+        unlocked: Boolean(raw.unlocked && raw.address),
+        address: raw.address || null,
+        balances,
+        summary: getFundedAssetsSummary(balances, isMainnet),
+    };
+}
+
+function buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt }) {
+    const mainSummary = getFundedAssetsSummary(balances, isMainnet);
+    const agentStatusText = agentInfo.unlocked
+        ? (isPt ? 'Ativa / Desbloqueada' : 'Active / Unlocked')
+        : agentInfo.exists
+            ? (isPt ? 'Criada (Sessão bloqueada)' : 'Created (Session locked)')
+            : (isPt ? 'Não criada ainda' : 'Not created yet');
+
+    if (isPt) {
+        const lines = [
+            `📊 **Saldos na ${activeNetwork}:**`,
+            `• **Main Wallet** (${userAddress ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : 'Não conectada'}): ${userAddress ? mainSummary.listText : 'Conecte sua carteira'}`,
+            `• **Agent Wallet** (${agentInfo.address ? `${agentInfo.address.slice(0, 6)}...${agentInfo.address.slice(-4)} — ` : ''}${agentStatusText}): ${agentInfo.exists ? agentInfo.summary.listText : '—'}`,
+        ];
+        if (!userAddress) {
+            lines.push(`\nConecte sua carteira para visualizar seus saldos em tempo real.`);
+        } else if (agentInfo.exists && agentInfo.summary.funded.length > 0) {
+            lines.push(`\nVocê pode fazer um **Deposit** da Main para a Agent Wallet, **Withdraw** da Agent para a Main, ou um **Swap** / **Bridge**.`);
+        } else {
+            lines.push(`\nSe quiser usar o Modo Autônomo sem popups, posso abrir a aba **Deposit** para você enviar fundos para a Agent Wallet.`);
+        }
+        return { content: lines.join('\n'), action: null };
+    }
+
+    const lines = [
+        `📊 **Wallet Balances on ${activeNetwork}:**`,
+        `• **Main Wallet** (${userAddress ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : 'Not connected'}): ${userAddress ? mainSummary.listText : 'Connect your wallet'}`,
+        `• **Agent Wallet** (${agentInfo.address ? `${agentInfo.address.slice(0, 6)}...${agentInfo.address.slice(-4)} — ` : ''}${agentStatusText}): ${agentInfo.exists ? agentInfo.summary.listText : '—'}`,
+    ];
+    if (!userAddress) {
+        lines.push(`\nPlease connect your wallet to view live balances.`);
+    } else if (agentInfo.exists && agentInfo.summary.funded.length > 0) {
+        lines.push(`\nYou can **Deposit** to the Agent Wallet, **Withdraw** back to your Main Wallet, or run a **Swap** / **Bridge**.`);
+    } else {
+        lines.push(`\nWant to fund your Agent Wallet for zero-popup Autonomous trades? Just say how much and which token to deposit.`);
+    }
+    return { content: lines.join('\n'), action: null };
+}
+
+function buildAgentFundResult({ amount, tokenSymbol, mainBalances, agentInfo, userAddress, activeNetwork, isMainnet, isPt }) {
+    if (!userAddress) {
+        return {
+            content: isPt
+                ? `🔌 Conecte sua **Main Wallet** primeiro para poder depositar fundos na **Agent Wallet**.`
+                : `🔌 Please connect your **Main Wallet** first before adding funds to your **Agent Wallet**.`,
+            action: null,
+        };
+    }
+
+    if (!agentInfo.exists || !agentInfo.unlocked) {
+        return {
+            content: isPt
+                ? `🔐 Para adicionar fundos na **Agent Wallet**, primeiro ${agentInfo.exists ? 'autorize sua sessão' : 'crie sua carteira do agente'} na **${activeNetwork}**. Clique abaixo para abrir:`
+                : `🔐 To add funds to your **Agent Wallet**, first ${agentInfo.exists ? 'authorize your session' : 'create your Agent Wallet'} on **${activeNetwork}**. Click below to open setup:`,
+            action: { action: 'UI_AGENT_SETUP', payload: { mode: agentInfo.exists ? 'unlock' : 'create', network: activeNetwork } },
+        };
+    }
+
+    const mainSummary = getFundedAssetsSummary(mainBalances, isMainnet);
+    if (mainSummary.funded.length === 0) {
+        return {
+            content: isPt
+                ? `⚠️ Sua **Main Wallet** está sem saldo útil disponível na **${activeNetwork}** para enviar ao agente.`
+                : `⚠️ Your **Main Wallet** currently has no usable balance on **${activeNetwork}** to deposit into the Agent Wallet.`,
+            action: null,
+        };
+    }
+
+    const parsedAmt = Number(amount || 0);
+    const hasAmt = Number.isFinite(parsedAmt) && parsedAmt > 0;
+    const normToken = tokenSymbol ? normalizeTokenSymbol(tokenSymbol) : (mainSummary.funded.length === 1 && hasAmt ? mainSummary.funded[0].symbol : null);
+
+    const supportedTokens = getSupportedTokens(isMainnet);
+    if (!normToken) {
+        return {
+            content: isPt
+                ? `💰 Qual ativo e quanto deseja depositar na **Agent Wallet**?`
+                : `💰 Which asset and amount would you like to deposit into your **Agent Wallet**?`,
+            action: null,
+            choices: buildTokenChoices(supportedTokens, mainBalances),
+        };
+    }
+
+    const tokenBal = getBalanceForToken(mainBalances, normToken);
+    const formattedTokBal = formatBalanceForDisplay(tokenBal, normToken);
+
+    if (!hasAmt) {
+        return {
+            content: isPt
+                ? `💳 Sua **Main Wallet** tem **${formattedTokBal} ${normToken}** disponíveis.\n\n• Quanto de **${normToken}** você quer depositar na **Agent Wallet**?`
+                : `💳 Your **Main Wallet** has **${formattedTokBal} ${normToken}** available.\n\n• How much **${normToken}** would you like to deposit into your **Agent Wallet**?`,
+            action: null,
+        };
+    }
+
+    if (parsedAmt > tokenBal + 1e-12) {
+        return {
+            content: isPt
+                ? `⚠️ Saldo insuficiente na **Main Wallet**: você tem **${formattedTokBal} ${normToken}**, que é menor que **${parsedAmt} ${normToken}**.\n\n• Informe um valor menor ou clique abaixo para ajustar.`
+                : `⚠️ Insufficient balance in **Main Wallet**: you have **${formattedTokBal} ${normToken}**, which is less than **${parsedAmt} ${normToken}**.\n\n• Enter a smaller amount or click below to adjust.`,
+            action: { action: 'UI_AGENT_FUND', payload: { tokenSymbol: normToken, amount: parsedAmt, network: activeNetwork, openModalOnly: true } },
+        };
+    }
+
+    return {
+        content: isPt
+            ? `⚡ **Depósito para Agent Wallet Pronto:**\n\n• **Origem:** Main Wallet\n• **Destino:** Agent Wallet\n• **Valor:** ${parsedAmt} ${normToken}\n• **Rede:** ${activeNetwork}\n\nClique abaixo para confirmar o envio na sua carteira.`
+            : `⚡ **Agent Wallet Deposit Ready:**\n\n• **From:** Main Wallet\n• **To:** Agent Wallet\n• **Amount:** ${parsedAmt} ${normToken}\n• **Network:** ${activeNetwork}\n\nClick below to confirm Deposit.`,
+        action: { action: 'UI_AGENT_FUND', payload: { tokenSymbol: normToken, amount: parsedAmt, network: activeNetwork } },
+    };
+}
+
+function buildAgentWithdrawResult({ amount, tokenSymbol, withdrawAll = false, targetWalletExplicit = false, agentInfo, mainBalances, activeNetwork, isMainnet, isPt }) {
+    const mainSummary = getFundedAssetsSummary(mainBalances, isMainnet);
+    const hasAgentFunds = agentInfo.summary.funded.length > 0;
+
+    if (!targetWalletExplicit) {
+        if (hasAgentFunds) {
+            return {
+                content: isPt
+                    ? `🤔 **De qual carteira** você deseja retirar?`
+                    : `🤔 **Which wallet** would you like to withdraw from?`,
+                action: null,
+                choices: [
+                    {
+                        iconImg: '/chains/arc.svg',
+                        label: 'Agent → Main Wallet',
+                        sublabel: agentInfo.summary.plainText,
+                        value: isPt ? 'da carteira do agente' : 'from agent wallet',
+                        tone: 'emerald',
+                    },
+                    {
+                        iconImg: '/chains/base.svg',
+                        label: isPt ? 'Main → Outra Rede' : 'Main → Another Network',
+                        sublabel: 'Bridge CCTP',
+                        value: isPt ? 'enviar USDC da Main para outra rede' : 'bridge USDC from main wallet',
+                        tone: 'blue',
+                    },
+                ],
+            };
+        }
+        return {
+            content: isPt
+                ? `🔎 Sua **Agent Wallet** está vazia no momento *(Main: ${mainSummary.listText})*. Deseja transferir USDC da Main Wallet para outra rede?`
+                : `🔎 Your **Agent Wallet** is currently empty *(Main: ${mainSummary.listText})*. Would you like to bridge USDC from your Main Wallet to another network?`,
+            action: null,
+            choices: buildNetworkChoices(!isMainnet),
+        };
+    }
+
+    if (!agentInfo.exists || !agentInfo.unlocked) {
+        return {
+            content: isPt
+                ? `🔐 Autorize primeiro a sessão da sua **Agent Wallet** para poder retirar fundos de volta para a Main Wallet.`
+                : `🔐 Please authorize your **Agent Wallet** session first to withdraw funds back to your Main Wallet.`,
+            action: { action: 'UI_AGENT_SETUP', payload: { mode: agentInfo.exists ? 'unlock' : 'create', network: activeNetwork } },
+        };
+    }
+
+    if (!hasAgentFunds) {
+        return {
+            content: isPt
+                ? `⚠️ Sua **Agent Wallet** não possui saldo útil disponível no momento para retirar.`
+                : `⚠️ Your **Agent Wallet** currently has no usable funds available to withdraw.`,
+            action: null,
+        };
+    }
+
+    if (withdrawAll) {
+        return {
+            content: isPt
+                ? `💸 **Retirada Completa da Agent Wallet:**\n\n• **Saldo disponível:** ${agentInfo.summary.listText}\n• **Destino:** Main Wallet\n\nClique abaixo para abrir a tela de retirada.`
+                : `💸 **Withdraw All Agent Funds:**\n\n• **Available:** ${agentInfo.summary.listText}\n• **Destination:** Main Wallet\n\nClick below to review and withdraw to your Main Wallet.`,
+            action: { action: 'UI_AGENT_WITHDRAW', payload: { withdrawAll: true, tokenSymbol: agentInfo.summary.funded[0]?.symbol || 'USDC', amount: null, network: activeNetwork } },
+        };
+    }
+
+    const parsedAmt = Number(amount || 0);
+    const hasAmt = Number.isFinite(parsedAmt) && parsedAmt > 0;
+    const normToken = tokenSymbol ? normalizeTokenSymbol(tokenSymbol) : (agentInfo.summary.funded.length === 1 && hasAmt ? agentInfo.summary.funded[0].symbol : null);
+
+    const supportedTokens = getSupportedTokens(isMainnet);
+    if (!normToken) {
+        return {
+            content: isPt
+                ? `💸 Qual ativo deseja retirar da **Agent Wallet**? *(ou diga "tudo")*`
+                : `💸 Which asset would you like to withdraw from your **Agent Wallet**? *(or say "all")*`,
+            action: null,
+            choices: [
+                ...buildTokenChoices(supportedTokens, agentInfo.balances),
+                { emoji: '💸', label: isPt ? 'Retirar Tudo' : 'Withdraw All', value: isPt ? 'tudo' : 'all', tone: 'blue' },
+            ],
+        };
+    }
+
+    const agentBal = getBalanceForToken(agentInfo.balances, normToken);
+    const formattedAgentBal = formatBalanceForDisplay(agentBal, normToken);
+
+    if (!hasAmt) {
+        return {
+            content: isPt
+                ? `💳 Sua **Agent Wallet** tem **${formattedAgentBal} ${normToken}**.\n\n• Quanto de **${normToken}** você quer retirar para a **Main Wallet**? *(ou diga "tudo")*`
+                : `💳 Your **Agent Wallet** has **${formattedAgentBal} ${normToken}**.\n\n• How much **${normToken}** would you like to withdraw to your **Main Wallet**? *(or say "all")*`,
+            action: null,
+        };
+    }
+
+    if (parsedAmt > agentBal + 1e-12) {
+        return {
+            content: isPt
+                ? `⚠️ A **Agent Wallet** tem **${formattedAgentBal} ${normToken}**, menor que **${parsedAmt} ${normToken}**.\n\n• Escolha um valor até **${formattedAgentBal} ${normToken}** ou clique abaixo para ajustar.`
+                : `⚠️ Your **Agent Wallet** holds **${formattedAgentBal} ${normToken}**, which is less than **${parsedAmt} ${normToken}**.\n\n• Choose up to **${formattedAgentBal} ${normToken}** or click below to adjust.`,
+            action: { action: 'UI_AGENT_WITHDRAW', payload: { tokenSymbol: normToken, amount: parsedAmt, withdrawAll: false, network: activeNetwork, openModalOnly: true } },
+        };
+    }
+
+    return {
+        content: isPt
+            ? `💸 **Retirada da Agent Wallet Pronta:**\n\n• **Origem:** Agent Wallet\n• **Destino:** Main Wallet\n• **Valor:** ${parsedAmt} ${normToken}\n\nClique abaixo para confirmar a retirada.`
+            : `💸 **Agent Wallet Withdrawal Ready:**\n\n• **From:** Agent Wallet\n• **To:** Main Wallet\n• **Amount:** ${parsedAmt} ${normToken}\n\nClick below to open Withdraw and confirm.`,
+        action: { action: 'UI_AGENT_WITHDRAW', payload: { tokenSymbol: normToken, amount: parsedAmt, withdrawAll: false, network: activeNetwork } },
+    };
 }
 
 export async function handleAgentChat(req, res) {
     try {
         const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-        const { messages, userAddress, networkName, chainId, usdcBalance, tokenBalances, isAutonomousMode, spendingLimit, remainingLimit } = body;
+        const { messages: rawMessages, userAddress, networkName, chainId, usdcBalance, tokenBalances, externalBalances, agentWallet, isAutonomousMode, spendingLimit, remainingLimit } = body;
 
-        if (!messages || !Array.isArray(messages)) {
+        if (!rawMessages || !Array.isArray(rawMessages)) {
             return res.status(400).json({ error: "Messages array is required." });
         }
+
+        const messages = rawMessages.map((m) =>
+            m?.role === 'user' && typeof m.content === 'string'
+                ? { ...m, content: normalizeUserTypos(m.content) }
+                : m
+        );
 
         const activeNetwork = networkName || 'Arc Mainnet';
         const activeChainId = chainId || 5042;
@@ -77,10 +696,10 @@ export async function handleAgentChat(req, res) {
             cirBTC: Number(tokenBalances?.cirBTC ?? tokenBalances?.CIRBTC ?? 0),
             ...(isTestnet ? { USDT: Number(tokenBalances?.USDT ?? 0) } : {})
         };
-        const formattedBalance = balances.USDC.toFixed(4);
-        const balanceSummary = Object.entries(balances)
-            .map(([sym, val]) => `${formatBalanceForDisplay(val, sym)} ${sym}`)
-            .join(', ');
+        const formattedBalance = formatBalanceForDisplay(balances.USDC, 'USDC');
+        const mainWalletSummary = getFundedAssetsSummary(balances, isMainnet);
+        const balanceSummary = mainWalletSummary.plainText;
+        const agentInfo = resolveAgentWalletContext(agentWallet, isMainnet);
 
         const isAutonomous = Boolean(isAutonomousMode);
         const capAmount = typeof remainingLimit === 'number' ? remainingLimit : (typeof spendingLimit === 'number' ? spendingLimit : 10);
@@ -90,6 +709,86 @@ export async function handleAgentChat(req, res) {
         const prompt = lastUserMsg.trim().toLowerCase();
         const activeMessages = getActiveIntentMessages(messages);
         const isPt = detectPortuguese(activeMessages.length > 0 ? activeMessages : messages);
+        const hasLlmEngine = Boolean(process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY);
+
+        const priorIntentMessages = activeMessages.length > 1 ? activeMessages.slice(0, -1) : [];
+        const priorContext = findPreviousContext(priorIntentMessages, isTestnet);
+
+        // 0. Quick Portfolio / Supply Wallet / Inbound Bridge & Ambiguous Withdraw Clarifications
+        const isPortfolioQuery = /\b(saldo|saldos|balance|balances|quanto\s+(?:eu\s+)?tenho|me\s+mostre\s+o?\s*saldo|show\s+(?:my\s+)?balances?|portfolio)\b/i.test(prompt)
+            && !/\b(swap|troca|trocar|bridge|ponte|depositar|deposit|retirar|sacar|withdraw|abastecer|fund)\b/i.test(prompt);
+        if (isPortfolioQuery) {
+            const pRes = buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+            return res.status(200).json({
+                success: true,
+                engine: "portfolio_stats",
+                message: { role: "assistant", content: pRes.content, action: pRes.action, choices: pRes.choices || null },
+                action: pRes.action,
+                choices: pRes.choices || null,
+            });
+        }
+
+        const isInboundPhrase = /\b(trazer\s+(?:usdc\s+)?de\s+outra\s+rede|bring\s+(?:usdc\s+)?from\s+another\s+network|de\s+outra\s+rede|from\s+other\s+networks?)\b/i.test(prompt);
+        if (isInboundPhrase || (priorContext.type === 'inbound_bridge' && (extractDestinationFromText(lastUserMsg, isTestnet) || /^\d+(?:[.,]\d+)?$/.test(prompt)))) {
+            const srcNet = extractDestinationFromText(lastUserMsg, isTestnet) || priorContext.sourceNetwork || null;
+            const explicitAgentTarget = /\b(agent|agente)\b/i.test(prompt);
+            const explicitMainTarget = /\b(main\s*wallet|carteira\s*principal|minha\s*main)\b/i.test(prompt);
+            const inboundTarget = explicitAgentTarget ? 'agent' : (explicitMainTarget ? 'main' : (priorContext.targetWallet || 'main'));
+            const inAmtMatch = lastUserMsg.match(/\b(\d+(?:[.,]\d+)?)\b/);
+            let inAmt = inAmtMatch ? parseFloat(inAmtMatch[1].replace(',', '.')) : null;
+            if (inAmt === 5042 || inAmt === 5042002 || !(inAmt > 0)) inAmt = null;
+            if (!inAmt) inAmt = findPreviousBridgeAmount(priorIntentMessages);
+            const inRes = buildInboundBridgeResponse({
+                amount: inAmt,
+                sourceNetwork: srcNet,
+                targetWallet: inboundTarget,
+                userAddress,
+                externalBalances: externalBalances || null,
+                agentInfo,
+                activeNetwork,
+                isTestnet,
+                isPt,
+            });
+            return res.status(200).json({
+                success: true,
+                engine: "inbound_bridge",
+                message: { role: "assistant", content: inRes.content, action: inRes.action, choices: inRes.choices || null },
+                action: inRes.action,
+                choices: inRes.choices || null,
+            });
+        }
+
+        const isSupplyPhrase = /\b(abastecer|carregar|fund\b|top\s*up)\b/i.test(prompt)
+            && !extractDestinationFromText(lastUserMsg, isTestnet)
+            && !/\b(swap|troca|trocar|retirar|sacar|withdraw)\b/i.test(prompt);
+        if (isSupplyPhrase) {
+            const supTokMatch = prompt.match(/\b(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc)\b/i);
+            const tokHint = supTokMatch ? normalizeTokenSymbol(supTokMatch[1]) : null;
+            const targetWalletHint = /\b(agent|agente)\b/i.test(prompt)
+                ? 'agent'
+                : /\b(main\s*wallet|principal|minha\s*main)\b/i.test(prompt)
+                    ? 'main'
+                    : null;
+            const supRes = buildSupplyWalletResponse({
+                tokenHint: tokHint,
+                targetWallet: targetWalletHint,
+                userAddress,
+                mainBalances: balances,
+                externalBalances: externalBalances || null,
+                agentInfo,
+                activeNetwork,
+                isMainnet,
+                isTestnet,
+                isPt,
+            });
+            return res.status(200).json({
+                success: true,
+                engine: "clarify_supply_wallet",
+                message: { role: "assistant", content: supRes.content, action: supRes.action, choices: supRes.choices || null },
+                action: supRes.action,
+                choices: supRes.choices || null,
+            });
+        }
 
         // 1. Guardrail: User asks to swap/trade USDT on Arc Mainnet
         if (isMainnet && (prompt.includes('usdt') || prompt.includes('tether'))) {
@@ -106,14 +805,49 @@ export async function handleAgentChat(req, res) {
             });
         }
 
-        // 2. Follow-up Check: User sends ONLY an amount (optionally with unit, e.g. "15", "15 USDC", "1 EURC", "50 euro")
-        const singleNumMatch = prompt.match(/^(?:troca|trocar|muda|mudar|swap|use|quero|muda pra|troca pra|gerar|criar|fatura|invoice)?\s*(\d+(?:\.\d+)?)\s*(usdc|eurc|cirbtc|btc|usdt|dol|dolar|dólar|dolares|dólares|dollars|dollar|euro|euros|eur)?$/i);
+        // 2. Follow-up Check: User sends ONLY an amount (optionally with unit, e.g. "15", "1,5 USDC", "1 EURC", "50 euro")
+        const singleNumMatch = prompt.match(/^(?:troca|trocar|muda|mudar|swap|use|quero|muda pra|troca pra|gerar|criar|fatura|invoice)?\s*(\d+(?:[.,]\d+)?)\s*(usdc|udsc|uscd|eurc|eruc|cirbtc|cibtc|btc|usdt|dol|dolar|dólar|dolares|dólares|dollars|dollar|euro|euros|eur)?$/i);
         if (singleNumMatch) {
-            const amount = parseFloat(singleNumMatch[1]);
+            const amount = parseFloat(singleNumMatch[1].replace(',', '.'));
             const explicitToken = normalizeTokenSymbol(singleNumMatch[2]);
             const prevContext = findPreviousContext(activeMessages, isTestnet);
 
-            if (prevContext.type === 'invoice') {
+            if (prevContext.type === 'agent_fund') {
+                const fundRes = buildAgentFundResult({
+                    amount,
+                    tokenSymbol: explicitToken || prevContext.token || null,
+                    mainBalances: balances,
+                    agentInfo,
+                    userAddress,
+                    activeNetwork,
+                    isMainnet,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "followup_agent_fund",
+                    message: { role: "assistant", content: fundRes.content, action: fundRes.action },
+                    action: fundRes.action,
+                });
+            } else if (prevContext.type === 'agent_withdraw') {
+                const wRes = buildAgentWithdrawResult({
+                    amount,
+                    tokenSymbol: explicitToken || prevContext.token || null,
+                    withdrawAll: false,
+                    targetWalletExplicit: true,
+                    agentInfo,
+                    mainBalances: balances,
+                    activeNetwork,
+                    isMainnet,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "followup_agent_withdraw",
+                    message: { role: "assistant", content: wRes.content, action: wRes.action },
+                    action: wRes.action,
+                });
+            } else if (prevContext.type === 'invoice') {
                 const invFollowUp = resolveInvoiceConversation({ activeMessages, lastUserMsg, activeNetwork, isAutonomous, isPt });
                 if (invFollowUp) {
                     return res.status(200).json({
@@ -140,7 +874,7 @@ export async function handleAgentChat(req, res) {
                         },
                         action: bridgeRes.action
                     });
-                } else {
+                } else if (!hasLlmEngine) {
                     const destList = isTestnet
                         ? "Base Sepolia, Arbitrum Sepolia, Optimism Sepolia, Ethereum Sepolia"
                         : "Base, Arbitrum One, Optimism, Ethereum, Polygon";
@@ -162,7 +896,7 @@ export async function handleAgentChat(req, res) {
                 const to = prevTokens.to && prevTokens.to !== from ? prevTokens.to : null;
 
                 if (from && to) {
-                    const swapRes = buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
+                    const swapRes = await buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
                     return res.status(200).json({
                         success: true,
                         engine: "followup_swap",
@@ -173,7 +907,7 @@ export async function handleAgentChat(req, res) {
                         },
                         action: swapRes.action
                     });
-                } else if (from && !to) {
+                } else if (from && !to && !hasLlmEngine) {
                     const destChoices = supportedTokens.filter(t => t !== from);
                     const formattedChoices = formatTokenList(destChoices, isPt);
                     return res.status(200).json({
@@ -182,37 +916,42 @@ export async function handleAgentChat(req, res) {
                         message: {
                             role: "assistant",
                             content: isPt
-                                ? `Perfeito! Para qual ativo você gostaria de trocar seus **${amount} ${from}**?\n\n• Opções na ${activeNetwork}: ${formattedChoices}`
-                                : `Got it! Which token would you like to receive in exchange for your **${amount} ${from}**?\n\n• Available options on ${activeNetwork}: ${formattedChoices}`
+                                ? `🔄 Para qual ativo deseja trocar **${amount} ${from}**?`
+                                : `🔄 Which token would you like to receive for **${amount} ${from}**?`,
+                            choices: buildTokenChoices(destChoices, balances),
                         },
-                        action: null
+                        action: null,
+                        choices: buildTokenChoices(destChoices, balances),
                     });
-                } else if (!from && to) {
+                } else if (!from && to && !hasLlmEngine) {
                     const srcChoices = supportedTokens.filter(t => t !== to);
-                    const formattedChoices = formatTokenList(srcChoices, isPt);
                     return res.status(200).json({
                         success: true,
                         engine: "ask_swap_source",
                         message: {
                             role: "assistant",
                             content: isPt
-                                ? `Perfeito! Qual token você quer usar para receber **${to}** (valor: **${amount}**)?\n\n• Opções na ${activeNetwork}: ${formattedChoices}`
-                                : `Got it! Which token would you like to swap to receive **${to}** (amount: **${amount}**)?\n\n• Available options on ${activeNetwork}: ${formattedChoices}`
+                                ? `🔄 Qual token quer usar para receber **${to}** (valor: **${amount}**)?`
+                                : `🔄 Which token would you like to swap to receive **${to}** (amount: **${amount}**)?`,
+                            choices: buildTokenChoices(srcChoices, balances),
                         },
-                        action: null
+                        action: null,
+                        choices: buildTokenChoices(srcChoices, balances),
                     });
-                } else {
-                    const formattedAll = formatTokenList(supportedTokens, isPt);
+                } else if (!hasLlmEngine) {
+                    const pairChoices = buildTokenChoices(supportedTokens, balances);
                     return res.status(200).json({
                         success: true,
                         engine: "ask_swap_pair",
                         message: {
                             role: "assistant",
                             content: isPt
-                                ? `Perfeito! Para esse valor de **${amount}**, qual token você quer **trocar** e qual token quer **receber**?\n\n• Ativos na ${activeNetwork}: ${formattedAll} *(ex: USDC para EURC ou EURC para USDC)*`
-                                : `Got it! For an amount of **${amount}**, which token do you want to **swap** and which one to **receive**?\n\n• Available on ${activeNetwork}: ${formattedAll} *(e.g., USDC to EURC or EURC to USDC)*`
+                                ? `🔄 Para esse valor de **${amount}**, qual token quer trocar e qual quer receber?`
+                                : `🔄 For an amount of **${amount}**, which token do you want to swap and which one to receive?`,
+                            choices: pairChoices,
                         },
-                        action: null
+                        action: null,
+                        choices: pairChoices,
                     });
                 }
             }
@@ -277,12 +1016,12 @@ export async function handleAgentChat(req, res) {
 
         // 4. Follow-up Check: Explicit swap pair or token reply (without guessing USDC as source!)
         const pairInLastMsg = extractSwapPair(lastUserMsg, isMainnet);
-        const amountInLastMsgMatch = lastUserMsg.match(/\b(\d+(?:\.\d+)?)\b/);
-        const amountInLastMsg = amountInLastMsgMatch ? parseFloat(amountInLastMsgMatch[1]) : null;
+        const amountInLastMsgMatch = lastUserMsg.match(/\b(\d+(?:[.,]\d+)?)\b/);
+        const amountInLastMsg = amountInLastMsgMatch ? parseFloat(amountInLastMsgMatch[1].replace(',', '.')) : null;
         if (pairInLastMsg) {
             const swapAmt = amountInLastMsg || findPreviousAmount(activeMessages);
             if (swapAmt) {
-                const swapRes = buildSwapActionResult({
+                const swapRes = await buildSwapActionResult({
                     amount: swapAmt,
                     from: pairInLastMsg.from,
                     to: pairInLastMsg.to,
@@ -317,9 +1056,10 @@ export async function handleAgentChat(req, res) {
         const bareToken = extractBareSingleToken(lastUserMsg);
         const prevTokens = findPreviousSwapTokens(activeMessages, isMainnet);
 
-        if ((explicitToToken || explicitFromToken || (!hasAmountInMsg && bareToken))) {
-            const prevContext = findPreviousContext(activeMessages, isTestnet);
-            if (prevContext.type !== 'bridge' && prevContext.type !== 'invoice') {
+        const isNonSwapActionMsg = /\b(depositar|dep[oó]sito|deposit|add\s*funds|adicionar\s*fundos|colocar\s+saldo|mandar\s+saldo|retirar|sacar|saque|withdraw|resgatar|devolver|tirar|bridge|ponte|cctp|abastecer|carregar|recarregar|fund\b|top\s*up)\b/i.test(lastUserMsg);
+        if (!isNonSwapActionMsg && (explicitToToken || explicitFromToken || (!hasAmountInMsg && bareToken))) {
+            const prevContext = findPreviousContext(priorIntentMessages, isTestnet);
+            if (prevContext.type !== 'bridge' && prevContext.type !== 'inbound_bridge' && prevContext.type !== 'invoice' && prevContext.type !== 'agent_fund' && prevContext.type !== 'agent_withdraw') {
                 let resolvedFrom = explicitFromToken || prevTokens.from;
                 let resolvedTo = explicitToToken || null;
 
@@ -329,7 +1069,7 @@ export async function handleAgentChat(req, res) {
                     } else if (prevTokens.to && bareToken !== prevTokens.to) {
                         resolvedFrom = bareToken;
                         resolvedTo = prevTokens.to;
-                    } else {
+                    } else if (!hasLlmEngine) {
                         const otherChoices = formatTokenList(supportedTokens.filter(t => t !== bareToken), isPt);
                         return res.status(200).json({
                             success: true,
@@ -348,7 +1088,7 @@ export async function handleAgentChat(req, res) {
                 if (resolvedFrom && resolvedTo && resolvedFrom !== resolvedTo) {
                     const swapAmount = amountInLastMsg || findPreviousAmount(activeMessages);
                     if (swapAmount) {
-                        const swapRes = buildSwapActionResult({
+                        const swapRes = await buildSwapActionResult({
                             amount: swapAmount,
                             from: resolvedFrom,
                             to: resolvedTo,
@@ -376,7 +1116,7 @@ export async function handleAgentChat(req, res) {
                         },
                         action: null
                     });
-                } else if (resolvedTo && !resolvedFrom) {
+                } else if (!hasLlmEngine && resolvedTo && !resolvedFrom) {
                     const srcChoices = formatTokenList(supportedTokens.filter(t => t !== resolvedTo), isPt);
                     return res.status(200).json({
                         success: true,
@@ -389,7 +1129,7 @@ export async function handleAgentChat(req, res) {
                         },
                         action: null
                     });
-                } else if (resolvedFrom && !resolvedTo) {
+                } else if (!hasLlmEngine && resolvedFrom && !resolvedTo) {
                     const dstChoices = formatTokenList(supportedTokens.filter(t => t !== resolvedFrom), isPt);
                     return res.status(200).json({
                         success: true,
@@ -409,16 +1149,18 @@ export async function handleAgentChat(req, res) {
         // 5. TIER 1: OpenAI API (gpt-4o-mini)
         if (process.env.OPENAI_API_KEY) {
             try {
-                const openaiResult = await callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, isAutonomous, capAmount, formattedCap);
+                const openaiResult = await callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous, capAmount, formattedCap);
                 return res.status(200).json({
                     success: true,
                     engine: "aura-core",
                     message: {
                         role: "assistant",
                         content: openaiResult.content,
-                        action: openaiResult.action
+                        action: openaiResult.action,
+                        choices: openaiResult.choices || null
                     },
-                    action: openaiResult.action
+                    action: openaiResult.action,
+                    choices: openaiResult.choices || null
                 });
             } catch (openaiErr) {
                 console.warn("[Aura AI] OpenAI API failed, falling back to Gemini:", openaiErr.message);
@@ -428,16 +1170,18 @@ export async function handleAgentChat(req, res) {
         // 6. TIER 2: Google Gemini API (gemini-1.5-flash)
         if (process.env.GEMINI_API_KEY) {
             try {
-                const geminiResult = await callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, isAutonomous, capAmount, formattedCap);
+                const geminiResult = await callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous, capAmount, formattedCap);
                 return res.status(200).json({
                     success: true,
                     engine: "aura-core",
                     message: {
                         role: "assistant",
                         content: geminiResult.content,
-                        action: geminiResult.action
+                        action: geminiResult.action,
+                        choices: geminiResult.choices || null
                     },
-                    action: geminiResult.action
+                    action: geminiResult.action,
+                    choices: geminiResult.choices || null
                 });
             } catch (geminiErr) {
                 console.warn("[Aura AI] Gemini API failed:", geminiErr.message);
@@ -445,16 +1189,18 @@ export async function handleAgentChat(req, res) {
         }
 
         // 7. TIER 3: Deterministic Fallback Engine
-        const fallbackResult = handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, isAutonomous, capAmount, formattedCap);
+        const fallbackResult = await handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, agentInfo, isAutonomous, capAmount, formattedCap);
         return res.status(200).json({
             success: true,
-            engine: "deterministic",
+            engine: fallbackResult.isGeneric ? "deterministic_generic" : "deterministic",
             message: {
                 role: "assistant",
                 content: fallbackResult.content,
-                action: fallbackResult.action
+                action: fallbackResult.action,
+                choices: fallbackResult.choices || null
             },
-            action: fallbackResult.action
+            action: fallbackResult.action,
+            choices: fallbackResult.choices || null
         });
 
     } catch (error) {
@@ -466,7 +1212,7 @@ export async function handleAgentChat(req, res) {
     }
 }
 
-function handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutonomous, capAmount, formattedCap }) {
+async function handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutonomous, capAmount, formattedCap }) {
     const activeMessages = getActiveIntentMessages(messages);
     const isPt = detectPortuguese(activeMessages.length > 0 ? activeMessages : messages);
     const supportedTokens = getSupportedTokens(isMainnet);
@@ -483,10 +1229,20 @@ function handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutono
         };
     }
 
-    // Verify the user actually specified BOTH source and target tokens in the active intent
+    // Verify both tokens appeared in the conversation (user or assistant) so the LLM never invents a default USDC pair
     const userTokens = findPreviousSwapTokens(activeMessages, isMainnet);
-    const hasExplicitFrom = Boolean(userTokens.from);
-    const hasExplicitTo = Boolean(userTokens.to);
+    const activeJoined = activeMessages.map(m => m.content || '').join(' ');
+    const mentionedInConv = (sym) => {
+        if (!sym) return false;
+        if (userTokens.from === sym || userTokens.to === sym) return true;
+        if (sym === 'USDC') return /\b(?:usdc|udsc|uscd|dol|dolar|dólar|dolares|dólares|dollars|dollar|usd)\b/i.test(activeJoined);
+        if (sym === 'EURC') return /\b(?:eurc|eruc|euro|euros|eur)\b/i.test(activeJoined);
+        if (sym === 'cirBTC') return /\b(?:cirbtc|cibtc|circle\s*btc|circle\s*bitcoin|btc|bitcoin)\b/i.test(activeJoined);
+        if (sym === 'USDT') return /\b(?:usdt|tether)\b/i.test(activeJoined);
+        return false;
+    };
+    const hasExplicitFrom = Boolean(from && mentionedInConv(from));
+    const hasExplicitTo = Boolean(to && mentionedInConv(to));
 
     if (!from || !to || !hasExplicitFrom || !hasExplicitTo || from === to || !amount || amount <= 0) {
         const formattedAll = formatTokenList(supportedTokens, isPt);
@@ -507,10 +1263,10 @@ function handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutono
         };
     }
 
-    return buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
+    return await buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
 }
 
-async function callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
+async function callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) throw new Error("OPENAI_API_KEY not configured.");
 
@@ -520,21 +1276,26 @@ async function callOpenAIEngine(messages, userAddress, activeNetwork, activeChai
         ? "Base Sepolia, Arbitrum Sepolia, Optimism Sepolia, Ethereum Sepolia"
         : "Base, Arbitrum One, Optimism, Ethereum, Polygon";
     const supportedTokensList = getSupportedTokens(isMainnet).join(', ');
+    const agentStatusLabel = agentInfo?.unlocked ? 'Unlocked' : (agentInfo?.exists ? 'Locked (needs 1-click Authorize)' : 'Not created yet');
+    const agentBalText = agentInfo?.summary?.plainText || '0.00 USDC';
 
     const systemPrompt = `You are Aura AI, the official financial co-pilot of Aura Payments.
 Active Network: ${activeNetwork} (Chain ID: ${activeChainId}).
-User connected wallet address: ${userAddress || 'Not connected'}.
-User Wallet Balances: ${balanceSummary}.
-Your goal is to help users execute swaps, cross-chain CCTP bridges (USDC only), and create instant B2B on-chain invoices (USDC or EURC) on ${activeNetwork}.
+Main Wallet Address: ${userAddress || 'Not connected'}.
+Main Wallet Balances: ${balanceSummary}.
+Agent Wallet (Circle Cloud Wallet): ${agentStatusLabel}${agentInfo?.address ? ` (${agentInfo.address})` : ''}.
+Agent Wallet Balances: ${agentBalText}.
+Your goal is to help users execute swaps, cross-chain CCTP bridges (USDC only), create B2B invoices (USDC or EURC), inspect balances across both Main & Agent wallets, deposit funds into the Agent Wallet (Add Funds), withdraw funds back to the Main Wallet (Withdraw), setup Autonomous Mode, and configure Safe Cap on ${activeNetwork}.
 ${isAutonomous ? `
 AUTONOMOUS AGENT POLICY (ACTIVE):
 - Spending Safety Cap: ${formattedCap} USDC.
 - Actions with amount <= ${formattedCap} USDC qualify for autonomous execution within the pre-approved safety cap.
-- Actions with amount > ${formattedCap} USDC strictly require manual wallet approval.` : ''}
+- Actions with amount > ${formattedCap} USDC strictly require manual wallet approval.
+- Do NOT mention or display remaining Safe Cap in responses unless the user explicitly asks to see their cap/limit.` : ''}
 
 CRITICAL SYSTEM RULES:
 1. Always be concise, helpful, objective, and professional.
-2. LANGUAGE RULE: Default is ENGLISH. If the user writes in Portuguese (or any other language, such as "quais redes?", "olá", "troca"), YOU MUST RESPOND IN THAT SAME LANGUAGE with 100% natural fluency! Never respond in English to a Portuguese message.
+2. LANGUAGE RULE: Default is ENGLISH. If the user writes in Portuguese (or any other language, such as "quais redes?", "olá", "troca", "depositar"), YOU MUST RESPOND IN THAT SAME LANGUAGE with 100% natural fluency! Never respond in English to a Portuguese message.
 3. OFFICIAL KNOWLEDGE & LINKS:
    - Official Website: https://www.aurapayments.xyz
    - Official X / Twitter: https://x.com/danilo_schrute
@@ -549,29 +1310,28 @@ CRITICAL SYSTEM RULES:
    - Circle CCTP Bridge ONLY transfers USDC (1:1 native USDC across chains).
    - Destination networks for ${activeNetwork}: ${destNetworks}.
    - NEVER call prepare_bridge if the destination network has not been explicitly chosen by the user!
-   - NEVER guess or auto-fill a destination network.
    - ONLY call prepare_bridge when BOTH amount AND destination network are explicitly confirmed by the user.
 6. SWAP SELECTION RULE (CRITICAL — DO NOT ASSUME USDC):
    - Supported tokens on ${activeNetwork}: ${supportedTokensList}.
-   - NEVER assume or default fromToken to "USDC" unless the user explicitly mentioned USDC / USD / dólar! Users may want to swap EURC -> USDC, cirBTC -> USDC, USDC -> EURC, etc.
-   - NEVER call prepare_swap if fromToken, toToken, or amount was NOT explicitly specified by the user!
-   - If the user just says "Quero fazer uma troca" or "I want to swap", DO NOT say "in exchange for your USDC". Instead, ask which token they want to swap FROM, which token they want to RECEIVE (${supportedTokensList}), and the amount!
+   - NEVER assume or default fromToken to "USDC" unless the user explicitly mentioned USDC / USD / dólar!
    - ONLY call prepare_swap when amount, fromToken, AND toToken are ALL explicitly specified or confirmed by the user (and fromToken !== toToken).
 7. INVOICE CURRENCY & BALANCE RULE:
    - Invoices support **USDC** or **EURC**.
-   - If the user already wrote USDC/USD/dol or EURC/EUR/euro anywhere in their message or conversation (case-insensitive, e.g. "1 usdc Danilo"), NEVER ask for the currency again — extract it immediately!
-   - If the user asks to create an invoice without specifying currency, ask for the amount, currency (USDC or EURC), and client name.
    - NEVER check wallet balance or block generate_invoice for insufficient balance — invoices are payment requests to RECEIVE funds!
-8. BALANCE VERIFICATION FOR SWAP / BRIDGE:
-   - For swap: ONLY check the wallet balance of **fromToken** (the token being SPENT/SOLD). NEVER check or require balance for **toToken** (the token being BOUGHT/RECEIVED — having 0 balance of toToken is completely normal!).
-   - For bridge: ONLY check the user's USDC balance (${formattedBalance} USDC).
-   - If the requested amount exceeds the **fromToken** balance (or USDC for bridge), explain that the **fromToken** balance is insufficient instead of calling prepare_swap or prepare_bridge. Otherwise, proceed!
-9. Structure responses cleanly with bullet points (•), bold text (**bold**), and line breaks.
-10. STRICT SCOPE & HUMBLE REDIRECT RULE (CRITICAL):
-   - NEVER write "Transação dentro do Teto Seguro", "Clique abaixo para executar", or "Bridge Prepared" as plain text without calling prepare_swap / prepare_bridge / generate_invoice! Always call the function tool when parameters are ready so the action button renders in the UI.
-   - You ONLY handle Aura Payments, Arc Network, stablecoins (USDC, EURC, cirBTC, USDT on Testnet), Swaps, CCTP Bridges, B2B Invoices, Portfolio/Balances, and Autonomous Mode / Safe Cap.
-   - NEVER entertain, follow along, list options, give recipes, or answer questions about unrelated topics (like food/pizza, sports, weather, movies, politics, general trivia, etc.).
-   - If the user goes off-topic, respond with a brief, humble, warm, lighthearted remark acknowledging your limitation and immediately steer them back to their ongoing operation (or offer Swap, Bridge, or Invoice).`;
+8. AGENT WALLET DEPOSITS, WITHDRAWALS & SMART CLARIFICATION (CRITICAL):
+   - NEVER refuse wallet balance queries, Agent Wallet deposits ("Add Funds"), or Agent Wallet withdrawals ("Withdraw")!
+   - When the user asks for balances -> ALWAYS show BOTH Main Wallet (${balanceSummary}) and Agent Wallet (${agentBalText}) using get_portfolio_stats or directly!
+   - When the user asks to **deposit / add funds to the Agent Wallet** -> Check Main Wallet balances. If token or amount is missing, ask clearly which asset from Main Wallet (${balanceSummary}) and how much they want to send! Once token + amount are clear (or if Agent Wallet isn't created/unlocked yet), call prepare_agent_fund (or setup_agent_wallet).
+   - When the user asks to **withdraw / take out funds** WITHOUT saying which wallet -> ALWAYS clarify intelligently: ask whether they want to **withdraw from Agent Wallet back to Main Wallet** (Agent balance: ${agentBalText}) OR **bridge USDC from Main Wallet to another network**! Once they specify Agent Wallet (or "withdraw all"), clarify asset/amount if missing, then call prepare_agent_withdraw.
+   - Users can also ask to create/unlock their Agent Wallet (setup_agent_wallet) or change their Safe Cap (configure_safe_cap).
+9. BALANCE VERIFICATION FOR SWAP / BRIDGE:
+   - For swap: ONLY check the balance of **fromToken** (never toToken). For bridge: check USDC (${formattedBalance} USDC).
+10. Structure responses cleanly with bullet points (•), bold text (**bold**), and line breaks.
+11. TYPO PREDICTION RULE: Users frequently type fast with missing/swapped letters (e.g., "abatecer" = "abastecer"/fund, "depisitar" = "depositar", "udsc" = "USDC", "arbitrun" = "Arbitrum One", "sadlo" = "saldo"). Immediately predict and execute/clarify the intended action without guessing Swap unless the user clearly meant swap.
+12. STRICT SCOPE & HUMBLE REDIRECT RULE (CRITICAL):
+   - NEVER write "Transação dentro do Teto Seguro", "Clique abaixo para executar", or "Bridge Prepared" as plain text without calling the tool!
+   - You handle Aura Payments, Arc Network, stablecoins (USDC, EURC, cirBTC, USDT on Testnet), Swaps, CCTP Bridges, B2B Invoices, Wallet Balances (Main & Agent), Agent Deposits/Withdrawals, and Autonomous Mode / Safe Cap.
+   - Politely decline ONLY truly off-topic requests (food/pizza, sports, weather, movies, coding homework) and steer back to Aura Payments.`;
 
     const openAITools = [
         {
@@ -643,11 +1403,64 @@ CRITICAL SYSTEM RULES:
             type: "function",
             function: {
                 name: "get_portfolio_stats",
-                description: "Retrieves portfolio balances and activity summary.",
+                description: "Retrieves balances and status for BOTH the user's Main Wallet and Circle Agent Wallet.",
                 parameters: {
                     type: "object",
                     properties: {
                         period: { type: "string", description: "Analysis period ('today', 'week', 'month', 'all')." }
+                    },
+                    required: []
+                }
+            }
+        },
+        {
+            type: "function",
+            function: {
+                name: "prepare_agent_fund",
+                description: `Prepares a deposit (Add Funds) from Main Wallet to Agent Wallet on ${activeNetwork}. Only call when the user clearly wants to deposit/fund their Agent Wallet. Omit amount/token if user didn't specify yet or ask them first.`,
+                parameters: {
+                    type: "object",
+                    properties: {
+                        amount: { type: "number", description: "Amount to deposit into Agent Wallet" },
+                        token: { type: "string", description: `Asset symbol (${supportedTokensList})` }
+                    },
+                    required: []
+                }
+            }
+        },
+        {
+            type: "function",
+            function: {
+                name: "prepare_agent_withdraw",
+                description: `Prepares a withdrawal from the Agent Wallet back to the Main Wallet on ${activeNetwork}. ONLY call when the user confirmed withdrawing from Agent Wallet (do NOT assume wallet if ambiguous).`,
+                parameters: {
+                    type: "object",
+                    properties: {
+                        amount: { type: "number", description: "Amount to withdraw (omit if withdrawAll is true)" },
+                        token: { type: "string", description: `Asset symbol (${supportedTokensList})` },
+                        withdrawAll: { type: "boolean", description: "True if user wants to withdraw all assets from Agent Wallet" }
+                    },
+                    required: []
+                }
+            }
+        },
+        {
+            type: "function",
+            function: {
+                name: "setup_agent_wallet",
+                description: "Opens Agent Wallet creation or session authorization modal for Autonomous Mode.",
+                parameters: { type: "object", properties: {}, required: [] }
+            }
+        },
+        {
+            type: "function",
+            function: {
+                name: "configure_safe_cap",
+                description: "Opens Safe Cap policy configuration modal (optionally pre-filling a requested USDC limit).",
+                parameters: {
+                    type: "object",
+                    properties: {
+                        spendingLimit: { type: "number", description: "Optional new Safe Cap in USDC" }
                     },
                     required: []
                 }
@@ -698,7 +1511,7 @@ CRITICAL SYSTEM RULES:
         }
 
         if (fnName === "prepare_swap") {
-            return handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutonomous, capAmount, formattedCap });
+            return await handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutonomous, capAmount, formattedCap });
         } else if (fnName === "generate_invoice") {
             const isPt = detectPortuguese(messages);
             return buildInvoiceActionResult({
@@ -731,11 +1544,48 @@ CRITICAL SYSTEM RULES:
             };
         } else if (fnName === "get_portfolio_stats") {
             const isPt = detectPortuguese(messages);
+            return buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+        } else if (fnName === "prepare_agent_fund") {
+            const isPt = detectPortuguese(messages);
+            return buildAgentFundResult({
+                amount: args.amount,
+                tokenSymbol: args.token,
+                mainBalances: balances,
+                agentInfo,
+                userAddress,
+                activeNetwork,
+                isMainnet,
+                isPt,
+            });
+        } else if (fnName === "prepare_agent_withdraw") {
+            const isPt = detectPortuguese(messages);
+            return buildAgentWithdrawResult({
+                amount: args.amount,
+                tokenSymbol: args.token,
+                withdrawAll: Boolean(args.withdrawAll),
+                targetWalletExplicit: true,
+                agentInfo,
+                mainBalances: balances,
+                activeNetwork,
+                isMainnet,
+                isPt,
+            });
+        } else if (fnName === "setup_agent_wallet") {
+            const isPt = detectPortuguese(messages);
             return {
                 content: isPt
-                    ? `📊 **Resumo da Carteira & Saldos:**\n\n• **Rede Ativa:** ${activeNetwork} (Chain ID: ${activeChainId})\n• **Endereço Conectado:** ${userAddress || 'Nenhuma carteira conectada'}\n• **Saldos Disponíveis:** ${balanceSummary}\n\nPosso te ajudar a preparar um **Swap**, transferir USDC via **Ponte CCTP** ou emitir uma **Fatura B2B**!`
-                    : `📊 **Wallet & Balances Summary:**\n\n• **Active Network:** ${activeNetwork} (Chain ID: ${activeChainId})\n• **Connected Address:** ${userAddress || 'No wallet connected'}\n• **Available Balances:** ${balanceSummary}\n\nI can help you prepare a **Swap**, bridge USDC via **Circle CCTP**, or generate a **B2B Invoice**!`,
-                action: null
+                    ? `🛡️ **Carteira do Agente (Modo Autônomo):**\n\nClique abaixo para ${agentInfo.exists ? 'autorizar sua sessão' : 'criar sua Agent Wallet'}.`
+                    : `🛡️ **Agent Wallet (Autonomous Mode):**\n\nClick below to ${agentInfo.exists ? 'authorize your session' : 'create your Agent Wallet'}.`,
+                action: { action: 'UI_AGENT_SETUP', payload: { mode: agentInfo.exists ? 'unlock' : 'create', network: activeNetwork } },
+            };
+        } else if (fnName === "configure_safe_cap") {
+            const isPt = detectPortuguese(messages);
+            const reqLim = Number(args.spendingLimit || 0);
+            return {
+                content: isPt
+                    ? `⚙️ **Safe Cap (Limite de Segurança):**\n\nClique abaixo para ajustar o limite de gastos autônomos.`
+                    : `⚙️ **Safe Cap Configuration:**\n\nClick below to configure your autonomous spending limit.`,
+                action: { action: 'UI_AGENT_CAP', payload: { spendingLimit: reqLim > 0 ? reqLim : null } },
             };
         }
     }
@@ -751,7 +1601,7 @@ CRITICAL SYSTEM RULES:
     };
 }
 
-async function callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
+async function callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) throw new Error("GEMINI_API_KEY not configured.");
 
@@ -765,6 +1615,8 @@ async function callGeminiEngine(messages, userAddress, activeNetwork, activeChai
         ? "Base Sepolia, Arbitrum Sepolia, Optimism Sepolia, Ethereum Sepolia"
         : "Base, Arbitrum One, Optimism, Ethereum, Polygon";
     const supportedTokensList = getSupportedTokens(isMainnet).join(', ');
+    const agentStatusLabel = agentInfo?.unlocked ? 'Unlocked' : (agentInfo?.exists ? 'Locked' : 'Not created yet');
+    const agentBalText = agentInfo?.summary?.plainText || '0.00 USDC';
 
     const tools = [
         {
@@ -805,6 +1657,49 @@ async function callGeminiEngine(messages, userAddress, activeNetwork, activeChai
                 },
                 required: ["amount", "destinationNetwork"]
             }
+        },
+        {
+            name: "get_portfolio_stats",
+            description: "Returns live balances and status of BOTH Main Wallet and Agent Wallet.",
+            parameters: { type: "object", properties: {} }
+        },
+        {
+            name: "prepare_agent_fund",
+            description: `Prepares a deposit from Main Wallet into the Agent Wallet on ${activeNetwork}.`,
+            parameters: {
+                type: "object",
+                properties: {
+                    amount: { type: "number", description: "Amount to deposit into Agent Wallet" },
+                    token: { type: "string", description: `Token symbol (${supportedTokensList})` }
+                }
+            }
+        },
+        {
+            name: "prepare_agent_withdraw",
+            description: `Prepares a withdrawal from the Agent Wallet back to the Main Wallet on ${activeNetwork}. Call ONLY when withdrawing from Agent Wallet is clear.`,
+            parameters: {
+                type: "object",
+                properties: {
+                    amount: { type: "number", description: "Amount to withdraw" },
+                    token: { type: "string", description: `Token symbol (${supportedTokensList})` },
+                    withdrawAll: { type: "boolean", description: "Set true to withdraw all assets" }
+                }
+            }
+        },
+        {
+            name: "setup_agent_wallet",
+            description: "Opens Agent Wallet creation or session authorization modal.",
+            parameters: { type: "object", properties: {} }
+        },
+        {
+            name: "configure_safe_cap",
+            description: "Opens Safe Cap spending limit configuration modal.",
+            parameters: {
+                type: "object",
+                properties: {
+                    spendingLimit: { type: "number", description: "Optional new Safe Cap in USDC" }
+                }
+            }
         }
     ];
 
@@ -813,13 +1708,16 @@ async function callGeminiEngine(messages, userAddress, activeNetwork, activeChai
         tools: [{ functionDeclarations: tools }],
         systemInstruction: `You are Aura AI, the official financial co-pilot of Aura Payments.
 Active Network: ${activeNetwork} (Chain ID: ${activeChainId}).
-User connected wallet address: ${userAddress || 'Not connected'}.
-User Wallet Balances: ${balanceSummary}.
+Main Wallet Address: ${userAddress || 'Not connected'}.
+Main Wallet Balances: ${balanceSummary}.
+Agent Wallet (Circle Cloud Wallet): ${agentStatusLabel}${agentInfo?.address ? ` (${agentInfo.address})` : ''}.
+Agent Wallet Balances: ${agentBalText}.
 ${isAutonomous ? `
 AUTONOMOUS AGENT POLICY (ACTIVE):
 - Spending Safety Cap: ${formattedCap} USDC.
 - Actions with amount <= ${formattedCap} USDC qualify for autonomous execution within the pre-approved safety cap.
-- Actions with amount > ${formattedCap} USDC strictly require manual wallet approval.` : ''}
+- Actions with amount > ${formattedCap} USDC strictly require manual wallet approval.
+- Do NOT mention or display remaining Safe Cap in responses unless the user explicitly asks to see their cap/limit.` : ''}
 
 CRITICAL RULES:
 1. Always be concise, helpful, objective, and professional.
@@ -830,12 +1728,16 @@ CRITICAL RULES:
    - Supported tokens: ${supportedTokensList}.
    - NEVER assume fromToken is USDC unless the user explicitly mentioned USDC / USD / dólar!
    - NEVER call prepare_swap if amount, fromToken, or toToken was NOT explicitly specified by the user!
-   - If the user just asks to swap without specifying tokens, ask which token they want to SWAP FROM, which token they want to RECEIVE (${supportedTokensList}), and the amount.
 5. BRIDGE RULE: Circle CCTP ONLY bridges USDC. Destination networks for ${activeNetwork}: ${destNetworks}.
    - NEVER call prepare_bridge if destination network or amount has not been explicitly chosen by the user!
-6. INVOICE RULE: Invoices support USDC or EURC. Ask for amount, currency (USDC or EURC), and client name if missing. NEVER block generate_invoice for insufficient balance!
-7. BALANCE VERIFICATION: For swap, ONLY check the balance of **fromToken** (the token being SOLD, never toToken — having 0 of toToken is normal!). Balances: ${balanceSummary}. For bridge, check USDC (${formattedBalance} USDC).
-8. STRICT SCOPE & HUMBLE REDIRECT RULE (CRITICAL): You ONLY handle Aura Payments, Arc Network, stablecoins, Swaps, CCTP Bridges, B2B Invoices, and Portfolio/Safe Cap. NEVER entertain or answer off-topic subjects (food/pizza, recipes, sports, weather, general chat). If the user goes off-topic, react briefly in a humble, friendly, lighthearted tone and steer them back to their ongoing operation (or offer Swap, Bridge, or Invoice).`
+6. INVOICE RULE: Invoices support USDC or EURC. Ask for amount, currency (USDC or EURC), and client name if missing.
+7. AGENT WALLET, BALANCES, DEPOSITS & WITHDRAWALS (CRITICAL):
+   - NEVER refuse balance queries, Agent Wallet deposits, or withdrawals!
+   - Balances query -> show BOTH Main Wallet (${balanceSummary}) and Agent Wallet (${agentBalText}) using get_portfolio_stats!
+   - Deposit / Add Funds -> inspect Main Wallet balances (${balanceSummary}); ask for missing token/amount, or call prepare_agent_fund / setup_agent_wallet.
+   - Withdraw / Retirar / Sacar WITHOUT specifying which wallet -> ALWAYS ask clearly whether they want to withdraw **from Agent Wallet back to Main Wallet** (Agent balance: ${agentBalText}) OR **bridge USDC from Main Wallet to another network**! Once clear, call prepare_agent_withdraw.
+8. TYPO PREDICTION RULE: Always anticipate user typing mistakes (e.g. "abatecer" -> "abastecer"/fund, "depisitar" -> "depositar", "sadlo" -> "saldo", "udsc" -> "USDC", "arbitrun" -> "Arbitrum One") and proceed directly with that intended action rather than defaulting to swap.
+9. STRICT SCOPE & HUMBLE REDIRECT RULE: You handle Aura Payments, Arc Network, stablecoins, Swaps, CCTP Bridges, B2B Invoices, Main/Agent Wallet Balances, Agent Deposits/Withdrawals, and Safe Cap. Politely redirect only truly unrelated topics (food, sports, weather).`
     });
 
     const formattedHistory = messages.map(msg => ({
@@ -872,7 +1774,7 @@ CRITICAL RULES:
         const args = call.args;
 
         if (fnName === "prepare_swap") {
-            return handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutonomous, capAmount, formattedCap });
+            return await handleSwapToolCall({ args, messages, activeNetwork, isMainnet, isAutonomous, capAmount, formattedCap });
         } else if (fnName === "prepare_bridge") {
             const dest = args.destinationNetwork;
             if (!dest) {
@@ -894,6 +1796,51 @@ CRITICAL RULES:
                 isAutonomous,
                 isPt
             });
+        } else if (fnName === "get_portfolio_stats") {
+            const isPt = detectPortuguese(messages);
+            return buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+        } else if (fnName === "prepare_agent_fund") {
+            const isPt = detectPortuguese(messages);
+            return buildAgentFundResult({
+                amount: args.amount,
+                tokenSymbol: args.token,
+                mainBalances: balances,
+                agentInfo,
+                userAddress,
+                activeNetwork,
+                isMainnet,
+                isPt,
+            });
+        } else if (fnName === "prepare_agent_withdraw") {
+            const isPt = detectPortuguese(messages);
+            return buildAgentWithdrawResult({
+                amount: args.amount,
+                tokenSymbol: args.token,
+                withdrawAll: Boolean(args.withdrawAll),
+                targetWalletExplicit: true,
+                agentInfo,
+                mainBalances: balances,
+                activeNetwork,
+                isMainnet,
+                isPt,
+            });
+        } else if (fnName === "setup_agent_wallet") {
+            const isPt = detectPortuguese(messages);
+            return {
+                content: isPt
+                    ? `🛡️ **Carteira do Agente (Modo Autônomo):**\n\nClique abaixo para ${agentInfo.exists ? 'autorizar sua sessão' : 'criar sua Agent Wallet'}.`
+                    : `🛡️ **Agent Wallet (Autonomous Mode):**\n\nClick below to ${agentInfo.exists ? 'authorize your session' : 'create your Agent Wallet'}.`,
+                action: { action: 'UI_AGENT_SETUP', payload: { mode: agentInfo.exists ? 'unlock' : 'create', network: activeNetwork } },
+            };
+        } else if (fnName === "configure_safe_cap") {
+            const isPt = detectPortuguese(messages);
+            const reqLim = Number(args.spendingLimit || 0);
+            return {
+                content: isPt
+                    ? `⚙️ **Safe Cap (Limite de Segurança):**\n\nClique abaixo para ajustar o limite de gastos autônomos.`
+                    : `⚙️ **Safe Cap Configuration:**\n\nClick below to configure your autonomous spending limit.`,
+                action: { action: 'UI_AGENT_CAP', payload: { spendingLimit: reqLim > 0 ? reqLim : null } },
+            };
         }
     }
 
@@ -903,7 +1850,7 @@ CRITICAL RULES:
     };
 }
 
-function handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
+async function handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
     const activeMessages = getActiveIntentMessages(messages);
     const lastUserMsg = messages.filter(m => m.role === 'user').pop()?.content || "";
     const prompt = lastUserMsg.trim().toLowerCase();
@@ -914,6 +1861,88 @@ function handleDeterministicIntent(messages, userAddress, activeNetwork, activeC
     const destNetworks = isTestnet
         ? "Base Sepolia, Arbitrum Sepolia, Optimism Sepolia, Ethereum Sepolia"
         : "Base, Arbitrum One, Optimism, Ethereum, Polygon";
+
+    const priorMessages = activeMessages.length > 1 ? activeMessages.slice(0, -1) : [];
+    const prevCtx = findPreviousContext(priorMessages, isTestnet);
+    const isAgentMentioned = /\b(agent|agente|autonomous|aut[oô]nomo|add\s*funds|adicionar\s*fundos)\b/i.test(prompt);
+    const isFundWords = /\b(depositar|dep[oó]sito|deposit|add\s*funds|adicionar\s*fundos|colocar\s+saldo|mandar\s+saldo|enviar\s+para\s+o\s+agente|carregar)\b/i.test(prompt);
+    const isWithdrawWords = /\b(retirar|sacar|saque|withdraw|resgatar|devolver|tirar)\b/i.test(prompt);
+    const isWithdrawAll = /\b(tudo|all|todo|todos|total)\b/i.test(prompt);
+    const tokMatch = prompt.match(/\b(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc)\b/i);
+    const extractedTok = tokMatch ? normalizeTokenSymbol(tokMatch[1]) : null;
+    const amtMatchDet = prompt.match(/(\d+(?:[.,]\d+)?)/);
+    const extractedAmt = amtMatchDet ? parseFloat(amtMatchDet[1].replace(',', '.')) : null;
+
+    if (isFundWords || (prevCtx.type === 'agent_fund' && !/swap|troca|bridge|ponte|invoice|fatura|retirar|sacar|withdraw|abastecer/i.test(prompt))) {
+        return buildAgentFundResult({
+            amount: extractedAmt,
+            tokenSymbol: extractedTok || prevCtx.token || null,
+            mainBalances: balances,
+            agentInfo,
+            userAddress,
+            activeNetwork,
+            isMainnet,
+            isPt,
+        });
+    }
+
+    if (prevCtx.type === 'clarify_supply_wallet' && extractedTok && !isAgentMentioned) {
+        return buildSupplyWalletResponse({
+            tokenHint: extractedTok,
+            userAddress,
+            mainBalances: balances,
+            agentInfo,
+            activeNetwork,
+            isMainnet,
+            isTestnet,
+            isPt,
+        });
+    }
+
+    if (isWithdrawWords || (prevCtx.type === 'agent_withdraw' && !/swap|troca|bridge|ponte|invoice|fatura|depositar|deposit/i.test(prompt))) {
+        const mentionsMainExplicit = /\b(main\s*wallet|carteira\s*principal|para\s*outra\s*rede|outra\s*rede|bridge|ponte|cctp)\b/i.test(prompt);
+        if (mentionsMainExplicit) {
+            return {
+                content: isPt
+                    ? `🌉 Para enviar **USDC da Main Wallet para outra rede** via Bridge CCTP, me diga o **valor** e a **rede de destino** (${destNetworks}).`
+                    : `🌉 To transfer **USDC from your Main Wallet to another network** via CCTP Bridge, tell me the **amount** and **destination network** (${destNetworks}).`,
+                action: null,
+            };
+        }
+        return buildAgentWithdrawResult({
+            amount: extractedAmt,
+            tokenSymbol: extractedTok || prevCtx.token || null,
+            withdrawAll: isWithdrawAll,
+            targetWalletExplicit: isAgentMentioned || prevCtx.type === 'agent_withdraw' || isWithdrawAll || /\b(volta|de\s+volta|for\s+main|para\s+(?:a\s+)?main|da\s+carteira\s+do\s+agente|from\s+agent)\b/i.test(prompt),
+            agentInfo,
+            mainBalances: balances,
+            activeNetwork,
+            isMainnet,
+            isPt,
+        });
+    }
+
+    if (/\b(saldo|saldos|balance|balances|portfolio|quanto\s+tenho)\b/i.test(prompt)) {
+        return buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+    }
+
+    if (/\b(safe\s*cap|teto|limite\s+de\s+gasto)\b/i.test(prompt) && /\b(mudar|alterar|ajustar|configurar|set|change|update|aumentar|diminuir)\b/i.test(prompt)) {
+        return {
+            content: isPt
+                ? `⚙️ **Safe Cap:**\n\nClique abaixo para configurar o limite de gastos autônomos.`
+                : `⚙️ **Safe Cap:**\n\nClick below to configure your autonomous spending limit.`,
+            action: { action: 'UI_AGENT_CAP', payload: { spendingLimit: extractedAmt && extractedAmt > 0 ? extractedAmt : null } },
+        };
+    }
+
+    if (/\b(criar\s+carteira|create\s+agent|autorizar|authorize|ativar\s+modo\s+aut[oô]nomo|enable\s+autonomous)\b/i.test(prompt)) {
+        return {
+            content: isPt
+                ? `🛡️ **Modo Autônomo:**\n\nClique abaixo para ${agentInfo.exists ? 'autorizar sua Agent Wallet' : 'criar sua Agent Wallet'}.`
+                : `🛡️ **Autonomous Mode:**\n\nClick below to ${agentInfo.exists ? 'authorize your Agent Wallet' : 'create your Agent Wallet'}.`,
+            action: { action: 'UI_AGENT_SETUP', payload: { mode: agentInfo.exists ? 'unlock' : 'create', network: activeNetwork } },
+        };
+    }
 
     const pairInPrompt = extractSwapPair(lastUserMsg, isMainnet);
     if (/swap|trade|troca|trocar/i.test(prompt) || pairInPrompt) {
@@ -927,57 +1956,60 @@ function handleDeterministicIntent(messages, userAddress, activeNetwork, activeC
         }
 
         const { from, to } = pairInPrompt || findPreviousSwapTokens(activeMessages, isMainnet);
-        const amountMatch = prompt.match(/(\d+(?:\.\d+)?)/);
-        const amount = amountMatch ? parseFloat(amountMatch[1]) : findPreviousAmount(activeMessages);
+        const amountMatch = prompt.match(/(\d+(?:[.,]\d+)?)/);
+        const amount = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : findPreviousAmount(activeMessages);
 
         if (amount && from && to && from !== to) {
-            return buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
-        } else if (amount && from && !to) {
-            const choices = formatTokenList(supportedTokens.filter(t => t !== from), isPt);
+        return buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
+    } else if (amount && from && !to) {
+            const destChoices = supportedTokens.filter(t => t !== from);
             return {
                 content: isPt
-                    ? `Perfeito! Para qual ativo você gostaria de trocar seus **${amount} ${from}**?\n\n• Opções na ${activeNetwork}: ${choices}`
-                    : `Got it! Which token would you like to receive in exchange for your **${amount} ${from}**?\n\n• Available options on ${activeNetwork}: ${choices}`,
-                action: null
+                    ? `🔄 Para qual ativo deseja trocar seus **${amount} ${from}**?`
+                    : `🔄 Which token would you like to receive for **${amount} ${from}**?`,
+                action: null,
+                choices: buildTokenChoices(destChoices, balances),
             };
         } else if (!amount && from && to && from !== to) {
             return {
                 content: isPt
-                    ? `Perfeito! Quantos **${from}** você gostaria de trocar por **${to}**?`
-                    : `Great! How many **${from}** would you like to swap for **${to}**?`,
+                    ? `🔄 Quantos **${from}** deseja trocar por **${to}**?`
+                    : `🔄 How many **${from}** would you like to swap for **${to}**?`,
                 action: null
             };
         } else {
-            const formattedAll = formatTokenList(supportedTokens, isPt);
             return {
                 content: isPt
-                    ? `Claro! Para preparar sua troca na **${activeNetwork}**, me informe:\n\n• Qual token quer **trocar** e qual quer **receber**? (Disponíveis: ${formattedAll})\n• Qual o **valor**?`
-                    : `Sure! To prepare your swap on **${activeNetwork}**, please let me know:\n\n• Which token you want to **swap** and which one to **receive**? (Available: ${formattedAll})\n• What **amount** would you like to trade?`,
-                action: null
+                    ? `🔄 Escolha qual ativo deseja **trocar** na **${activeNetwork}** e informe o valor:`
+                    : `🔄 Choose which token to **swap** on **${activeNetwork}** and enter the amount:`,
+                action: null,
+                choices: buildTokenChoices(supportedTokens, balances),
             };
         }
     }
 
     if (/bridge|cctp|ponte|transferir/i.test(prompt)) {
         const dest = extractDestinationFromText(prompt, isTestnet);
-        const amountMatch = prompt.match(/(\d+(?:\.\d+)?)\s*(?:usdc|dol|dolar|dólar)?/i);
-        const amount = amountMatch ? parseFloat(amountMatch[1]) : null;
+        const amountMatch = prompt.match(/(\d+(?:[.,]\d+)?)\s*(?:usdc|dol|dolar|dólar)?/i);
+        const amount = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : null;
 
         if (amount && dest) {
             return buildBridgeActionResult({ amount, destination: dest, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
         } else if (amount && !dest) {
             return {
                 content: isPt
-                    ? `Perfeito! Para qual rede de destino você deseja enviar os **${amount} USDC** via CCTP?\n\n• Escolha entre: **${destNetworks}**`
-                    : `Got it! Which destination network would you like to bridge the **${amount} USDC** to via Circle CCTP?\n\n• Choose from: **${destNetworks}**`,
-                action: null
+                    ? `🌉 Para qual rede deseja enviar os **${amount} USDC**?`
+                    : `🌉 Which network would you like to bridge **${amount} USDC** to?`,
+                action: null,
+                choices: buildNetworkChoices(isTestnet),
             };
         } else {
             return {
                 content: isPt
-                    ? `Com a ponte CCTP na ${activeNetwork}, você pode transferir **USDC** com liquidez nativa 1:1.\n\n• **Redes de Destino:** ${destNetworks}\n\nPor favor, informe o valor em USDC e a rede para preparar a transação!`
-                    : `With Circle CCTP Bridge on ${activeNetwork}, you can transfer **USDC** with 1:1 native liquidity.\n\n• **Destination Networks:** ${destNetworks}\n\nPlease enter the USDC amount and destination network to prepare the bridge!`,
-                action: null
+                    ? `🌉 Escolha a rede de destino para enviar **USDC** via CCTP e informe o valor:`
+                    : `🌉 Choose a destination network to bridge **USDC** via CCTP and enter the amount:`,
+                action: null,
+                choices: buildNetworkChoices(isTestnet),
             };
         }
     }
@@ -1008,6 +2040,7 @@ function handleDeterministicIntent(messages, userAddress, activeNetwork, activeC
     }
 
     return {
+        isGeneric: true,
         content: isPt
             ? `Olá! Sou o assistente financeiro do Aura Payments. Posso te ajudar a realizar swaps, transferências cross-chain de USDC via bridge CCTP ou emitir faturas B2B em USDC ou EURC. Como posso te ajudar?`
             : `Hello! I'm Aura AI. I can help you execute on-chain swaps, bridge USDC across networks via Circle CCTP, or generate B2B invoices in USDC or EURC. How can I assist you today?`,
@@ -1026,9 +2059,27 @@ function extractDestinationFromText(text, isTestnet = false) {
     return null;
 }
 
+function stripAssistantExamples(text) {
+    if (!text || typeof text !== 'string') return '';
+    return text
+        .split('\n')
+        .filter(line => !/^\s*[•*-]/.test(line))
+        .join(' ')
+        .replace(/\([^)]*(?:e\.g\.|ex:)[^)]*\)/gi, ' ')
+        .trim();
+}
+
 function extractSwapPair(text, isMainnet = true) {
     if (!text || typeof text !== 'string') return null;
-    const m = text.match(/\b(usdc|eurc|usdt|cirbtc|btc|dol|dolar|dólar|dolares|dólares|dollars|dollar|usd|euro|euros|eur)\b\s*(?:para|pra|por|em|->|to|for|into)\s*\b(usdc|eurc|usdt|cirbtc|btc|dol|dolar|dólar|dolares|dólares|dollars|dollar|usd|euro|euros|eur)\b/i);
+    const directRegex = new RegExp(
+        `\\b(${TOKEN_WORD_PATTERN})\\b\\s*(?:\\/|->|=>|-|\\bx\\b|\\b(?:para|pra|por|em|to|for|into)\\b)\\s*\\b(${TOKEN_WORD_PATTERN})\\b`,
+        'i'
+    );
+    const contextualRegex = new RegExp(
+        `(?:amount of|how many|quantos|quantas|swap|trocar|exchange)\\s+(?:your\\s+|seus\\s+)?\\b(${TOKEN_WORD_PATTERN})\\b[^.!?\\n]{0,55}?\\b(?:for|to|into|por|para|pra|em)\\b\\s+(?:your\\s+)?\\b(${TOKEN_WORD_PATTERN})\\b`,
+        'i'
+    );
+    const m = text.match(directRegex) || text.match(contextualRegex);
     if (!m) return null;
     const from = normalizeTokenSymbol(m[1]);
     const to = normalizeTokenSymbol(m[2]);
@@ -1039,7 +2090,7 @@ function extractSwapPair(text, isMainnet = true) {
 
 function extractToTokenPreposition(text, isMainnet = true) {
     if (!text || typeof text !== 'string') return null;
-    const m = text.match(/\b(?:para|pra|por|to|for|into|receive|receber|comprar|buy)\s+(usdc|eurc|usdt|cirbtc|btc|euro|euros)\b/i);
+    const m = text.match(/\b(?:para|pra|por|to|for|into|receive|receber|comprar|buy)\s+(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc|euro|euros)\b/i);
     if (!m) return null;
     const sym = normalizeTokenSymbol(m[1]);
     if (isMainnet && sym === 'USDT') return null;
@@ -1048,12 +2099,12 @@ function extractToTokenPreposition(text, isMainnet = true) {
 
 function extractFromTokenPreposition(text, isMainnet = true) {
     if (!text || typeof text !== 'string') return null;
-    const prepMatch = text.match(/\b(?:de|do|da|from|sell|vender|tenho|meu|minha)\s+(usdc|eurc|usdt|cirbtc|btc)\b/i);
+    const prepMatch = text.match(/\b(?:de|do|da|from|sell|vender|tenho|meu|minha)\s+(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc)\b/i);
     if (prepMatch) {
         const sym = normalizeTokenSymbol(prepMatch[1]);
         return (isMainnet && sym === 'USDT') ? null : sym;
     }
-    const amtMatch = text.match(/\b\d+(?:\.\d+)?\s*(usdc|eurc|usdt|cirbtc|btc|dol|dolar|dólar|dolares|dólares|dollars|dollar|euro|euros)\b/i);
+    const amtMatch = text.match(/\b\d+(?:[.,]\d+)?\s*(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc|dol|dolar|dólar|dolares|dólares|dollars|dollar|euro|euros)\b/i);
     if (amtMatch) {
         const sym = normalizeTokenSymbol(amtMatch[1]);
         return (isMainnet && sym === 'USDT') ? null : sym;
@@ -1064,7 +2115,7 @@ function extractFromTokenPreposition(text, isMainnet = true) {
 function extractBareSingleToken(text) {
     if (!text || typeof text !== 'string') return null;
     const clean = text.trim().replace(/[?.!,]+$/g, '');
-    if (!/^(?:usdc|eurc|usdt|cirbtc|btc|circle\s*btc|circle\s*bitcoin|euro|euros)$/i.test(clean)) {
+    if (!/^(?:usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc|circle\s*btc|circle\s*bitcoin|euro|euros)$/i.test(clean)) {
         return null;
     }
     return normalizeTokenSymbol(clean);
@@ -1096,9 +2147,9 @@ function findPreviousBridgeAmount(messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
         if (msg.role === 'user') {
-            const m = msg.content.match(/\b(\d+(?:\.\d+)?)\s*(?:usdc|dol|dolar|dólar|dolares|dollars)?\b/i);
+            const m = msg.content.match(/\b(\d+(?:[.,]\d+)?)\s*(?:usdc|dol|dolar|dólar|dolares|dollars)?\b/i);
             if (m) {
-                const val = parseFloat(m[1]);
+                const val = parseFloat(m[1].replace(',', '.'));
                 if (val !== 5042 && val !== 5042002) return val;
             }
         } else if (msg.action?.action === 'UI_PREPARE_BRIDGE' && msg.action?.payload?.amount) {
@@ -1128,7 +2179,7 @@ function getActiveIntentMessages(messages) {
     if (!messages || !Array.isArray(messages)) return [];
     const cancelRegex = /\b(mudei de ideia|mudou de ideia|esquece|esquecer|cancela|cancelar|deixa pra l[aá]|n[aã]o quero mais|changed my mind|never\s?mind|forget it|cancel|start over)\b/i;
     const receiptRegex = /(Executed Successfully|Swap Completed|Bridge Completed|Invoice Created Successfully)/i;
-    const freshIntentRegex = /\b((?:quero|gostaria de|preciso|vou)\s+(?:fazer\s+)?(?:uma?\s+)?(?:troca|swap|ponte|bridge|fatura|cobran[cç]a|invoice)|i\s+(?:want|need|would like)\s+to\s+(?:swap|make a bridge|bridge|create an invoice)|new\s+(?:swap|bridge|invoice)|nova\s+(?:troca|ponte|fatura))\b/i;
+    const freshIntentRegex = /\b((?:quero|gostaria de|preciso|vou)\s+(?:fazer\s+)?(?:uma?\s+)?(?:troca|swap|ponte|bridge|fatura|cobran[cç]a|invoice|depositar|dep[oó]sito|retirar|sacar|abastecer)|i\s+(?:want|need|would like)\s+to\s+(?:swap|make a bridge|bridge|create an invoice|deposit|add funds|withdraw)|me\s+mostre\s+o?\s*saldo|qual\s+meu\s+saldo|show\s+(?:my\s+)?balances?|new\s+(?:swap|bridge|invoice)|nova\s+(?:troca|ponte|fatura))\b/i;
 
     let startIndex = 0;
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1155,9 +2206,9 @@ function findPreviousAmount(messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
         if (msg.role === 'user') {
-            const m = msg.content.match(/\b(\d+(?:\.\d+)?)\s*(?:usdc|eurc|cirbtc|btc|usdt|dol|dolar|dólar|dolares|dollars|euro|euros)?\b/i);
+            const m = msg.content.match(/\b(\d+(?:[.,]\d+)?)\s*(?:usdc|udsc|uscd|eurc|eruc|cirbtc|cibtc|btc|usdt|dol|dolar|dólar|dolares|dollars|euro|euros)?\b/i);
             if (m) {
-                const val = parseFloat(m[1]);
+                const val = parseFloat(m[1].replace(',', '.'));
                 if (val !== 5042 && val !== 5042002) return val;
             }
         } else if (msg.action?.payload?.amount) {
@@ -1204,6 +2255,12 @@ function findPreviousSwapTokens(messages, isMainnet = true) {
                     }
                 }
             }
+        } else if (msg.role === 'assistant') {
+            const cleanedAssistant = stripAssistantExamples(msg.content || '');
+            const assistantPair = extractSwapPair(cleanedAssistant, isMainnet);
+            if (assistantPair) {
+                return assistantPair;
+            }
         }
     }
     if (from && to && from === to) to = null;
@@ -1213,47 +2270,102 @@ function findPreviousSwapTokens(messages, isMainnet = true) {
 function findPreviousContext(messages, isTestnet = false) {
     if (!messages || !Array.isArray(messages)) return { type: 'swap' };
     const prevBridgeDest = findPreviousBridgeDestination(messages, isTestnet);
-    if (prevBridgeDest) {
-        return {
-            type: 'bridge',
-            destination: prevBridgeDest
-        };
-    }
+    let lastToken = null;
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
         const txt = msg.content || "";
+        const plainTxt = txt.replace(/\*\*/g, '');
+        if (msg.role === 'assistant' && /Welcome to Aura Terminal/i.test(plainTxt)) {
+            continue;
+        }
+        if (!lastToken) {
+            const tm = plainTxt.match(/\b(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc)\b/i);
+            if (tm) lastToken = normalizeTokenSymbol(tm[1]);
+        }
+        if (msg.action?.payload?.direction === 'inbound' || /\b(de qual rede|which network do you want to bring|trazer usdc de outra rede|deseja trazer de|would you like to bring from|from another network into|abastecer sua Main Wallet|abastecer sua Agent Wallet|into your Main Wallet|into your Agent Wallet)\b/i.test(plainTxt)) {
+            const netFound = extractDestinationFromText(plainTxt, isTestnet) || prevBridgeDest;
+            const tw = msg.action?.payload?.targetWallet || (/\b(agent\s*wallet|para a agente|carteira do agente)\b/i.test(plainTxt) ? 'agent' : 'main');
+            return { type: 'inbound_bridge', sourceNetwork: netFound, targetWallet: tw };
+        }
+        if (/\b(como você quer abastecer|how would you like to add)\b/i.test(plainTxt)) {
+            return { type: 'clarify_supply_wallet', token: lastToken };
+        }
+        if (msg.action?.action === 'UI_AGENT_FUND' || /\b(depositar|dep[oó]sito|deposit|add\s*funds|adicionar\s*fundos)\b/i.test(plainTxt)) {
+            return { type: 'agent_fund', token: lastToken };
+        }
+        if (msg.action?.action === 'UI_AGENT_WITHDRAW' || /\b(retirar|sacar|saque|withdraw|devolver)\b/i.test(plainTxt)) {
+            return { type: 'agent_withdraw', token: lastToken };
+        }
         const isBridge = msg.action?.action === 'UI_PREPARE_BRIDGE' ||
-            /bridge|cctp|ponte|transferir|enviar/i.test(txt);
-        if (isBridge) {
+            /bridge|cctp|ponte/i.test(plainTxt) ||
+            (/\btransferir\b/i.test(plainTxt) && !/\b(agent|agente)\b/i.test(plainTxt));
+        if (isBridge || prevBridgeDest) {
             return {
                 type: 'bridge',
                 destination: prevBridgeDest
             };
         }
-        if (msg.action?.action === 'UI_GENERATE_INVOICE' || /invoice|fatura|cobran/i.test(txt)) {
+        if (msg.action?.action === 'UI_GENERATE_INVOICE' || /invoice|fatura|cobran/i.test(plainTxt)) {
             return { type: 'invoice' };
         }
-        if (msg.action?.action === 'UI_PREPARE_SWAP' || /\b(?:swap|trade|troca|trocar)\b/i.test(txt)) {
+        if (msg.action?.action === 'UI_PREPARE_SWAP' || /\b(?:swap|trade|troca|trocar)\b/i.test(plainTxt)) {
             return { type: 'swap' };
         }
+    }
+    if (prevBridgeDest) {
+        return { type: 'bridge', destination: prevBridgeDest };
     }
     return { type: 'swap' };
 }
 
-function buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt }) {
+async function resolveAssetUsdcValue(symbol, amount) {
     const numAmt = Number(amount || 0);
-    const isWithinCap = Boolean(isAutonomous) && numAmt <= capAmount;
-    const remainingAfter = Math.max(0, capAmount - numAmt).toFixed(2);
+    if (!Number.isFinite(numAmt) || numAmt <= 0) return { usdcValue: 0, priced: true, isConverted: false };
+    const symUpper = String(symbol || 'USDC').toUpperCase();
+    if (symUpper === 'USDC' || symUpper === 'USDT') {
+        return { usdcValue: numAmt, priced: true, isConverted: false };
+    }
+
+    const pair = symUpper === 'EURC' ? 'EUR-USD' : symUpper === 'CIRBTC' ? 'BTC-USD' : null;
+    if (!pair) return { usdcValue: null, priced: false, isConverted: true };
+
+    try {
+        const res = await fetch(`https://api.coinbase.com/v2/prices/${pair}/spot`, {
+            signal: AbortSignal.timeout(2500),
+        });
+        if (res.ok) {
+            const json = await res.json();
+            const rate = Number(json?.data?.amount);
+            if (Number.isFinite(rate) && rate > 0) {
+                return { usdcValue: numAmt * rate, priced: true, isConverted: true };
+            }
+        }
+    } catch (_) {}
+
+    return { usdcValue: null, priced: false, isConverted: true };
+}
+
+async function buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt }) {
+    const numAmt = Number(amount || 0);
+    const { usdcValue, priced, isConverted } = await resolveAssetUsdcValue(from, numAmt);
+    const effectiveUsd = priced && usdcValue !== null ? usdcValue : null;
+    const isWithinCap = Boolean(isAutonomous) && effectiveUsd !== null && effectiveUsd <= capAmount;
+    const equivTag = isConverted && effectiveUsd !== null ? ` (~${effectiveUsd.toFixed(2)} USDC)` : '';
+    const remainingAfter = effectiveUsd !== null ? Math.max(0, capAmount - effectiveUsd).toFixed(2) : formattedCap;
 
     let content = '';
     if (isWithinCap) {
         content = isPt
-            ? `⚡ **Transação dentro do Teto Seguro (${amount} ${from}):**\n\n• **Trocar:** ${amount} ${from}\n• **Receber:** ${to}\n• **Rede:** ${activeNetwork}\n• **Teto Restante:** ${remainingAfter} USDC\n\nOperação aprovada pelo limite configurado. Clique abaixo para executar.`
-            : `⚡ **Autonomous Safety Cap Approved (${amount} ${from}):**\n\n• **Swap:** ${amount} ${from}\n• **Receive:** ${to}\n• **Network:** ${activeNetwork}\n• **Remaining Cap:** ${remainingAfter} USDC\n\nApproved within your spending policy. Click below to execute.`;
-    } else if (isAutonomous && numAmt > capAmount) {
+            ? `⚡ **Transação dentro do Teto Seguro (${amount} ${from}${equivTag}):**\n\n• **Trocar:** ${amount} ${from}${equivTag}\n• **Receber:** ${to}\n• **Rede:** ${activeNetwork}\n\nOperação aprovada pelo limite configurado. Clique abaixo para executar.`
+            : `⚡ **Autonomous Safety Cap Approved (${amount} ${from}${equivTag}):**\n\n• **Swap:** ${amount} ${from}${equivTag}\n• **Receive:** ${to}\n• **Network:** ${activeNetwork}\n\nApproved within your spending policy. Click below to execute.`;
+    } else if (isAutonomous && !priced) {
         content = isPt
-            ? `⚠️ **Teto de Segurança Excedido:**\n\n• **Solicitado:** ${amount} ${from}\n• **Teto Disponível:** ${formattedCap} USDC\n• **Rede:** ${activeNetwork}\n\nPor proteção patrimonial, operações acima do limite exigem confirmação manual na sua carteira.`
-            : `⚠️ **Safety Spending Cap Exceeded:**\n\n• **Requested:** ${amount} ${from}\n• **Available Cap:** ${formattedCap} USDC\n• **Network:** ${activeNetwork}\n\nFor security, transactions above your allowance require manual wallet confirmation.`;
+            ? `⚠️ **Cotação em USD indisponível no momento:**\n\n• **Trocar:** ${amount} ${from}\n• **Receber:** ${to}\n• **Rede:** ${activeNetwork}\n\nPara proteger seu Safe Cap, confirme manualmente na sua carteira.`
+            : `⚠️ **Live USD Rate Unavailable:**\n\n• **Swap:** ${amount} ${from}\n• **Receive:** ${to}\n• **Network:** ${activeNetwork}\n\nTo protect your Safe Cap, please confirm manually in your wallet.`;
+    } else if (isAutonomous && effectiveUsd > capAmount) {
+        content = isPt
+            ? `⚠️ **Teto de Segurança Excedido:**\n\n• **Solicitado:** ${amount} ${from}${equivTag}\n• **Teto Disponível:** ${formattedCap} USDC\n• **Rede:** ${activeNetwork}\n\nPor proteção patrimonial, operações acima do limite exigem confirmação manual na sua carteira.`
+            : `⚠️ **Safety Spending Cap Exceeded:**\n\n• **Requested:** ${amount} ${from}${equivTag}\n• **Available Cap:** ${formattedCap} USDC\n• **Network:** ${activeNetwork}\n\nFor security, transactions above your allowance require manual wallet confirmation.`;
     } else {
         content = isPt
             ? `🔄 **Transação de Troca Preparada:**\n\n• **Trocar:** ${amount} ${from}\n• **Receber:** ${to}\n• **Rede:** ${activeNetwork}\n\nRevise a cotação e confirme com segurança.`
@@ -1270,6 +2382,7 @@ function buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, 
                 to,
                 network: activeNetwork,
                 isAutonomous: isWithinCap,
+                usdcEquivalent: effectiveUsd !== null ? Number(effectiveUsd.toFixed(2)) : null,
                 remainingCapAfter: Number(remainingAfter)
             }
         }
@@ -1284,8 +2397,8 @@ function buildBridgeActionResult({ amount, destination, activeNetwork, isAutonom
     let content = '';
     if (isWithinCap) {
         content = isPt
-            ? `⚡ **Ponte dentro do Teto Seguro (${amount} USDC):**\n\n• **Valor:** ${amount} USDC\n• **Destino:** ${destination}\n• **Origem:** ${activeNetwork}\n• **Teto Restante:** ${remainingAfter} USDC\n\nOperação aprovada pelo limite configurado. Clique abaixo para executar.`
-            : `⚡ **Autonomous Safety Cap Approved (${amount} USDC):**\n\n• **Amount:** ${amount} USDC\n• **Destination:** ${destination}\n• **Source Network:** ${activeNetwork}\n• **Remaining Cap:** ${remainingAfter} USDC\n\nApproved within your spending policy. Click below to execute.`;
+            ? `⚡ **Ponte dentro do Teto Seguro (${amount} USDC):**\n\n• **Valor:** ${amount} USDC\n• **Destino:** ${destination}\n• **Origem:** ${activeNetwork}\n\nOperação aprovada pelo limite configurado. Clique abaixo para executar.`
+            : `⚡ **Autonomous Safety Cap Approved (${amount} USDC):**\n\n• **Amount:** ${amount} USDC\n• **Destination:** ${destination}\n• **Source Network:** ${activeNetwork}\n\nApproved within your spending policy. Click below to execute.`;
     } else if (isAutonomous && numAmt > capAmount) {
         content = isPt
             ? `⚠️ **Teto de Segurança Excedido:**\n\n• **Solicitado:** ${amount} USDC\n• **Teto Disponível:** ${formattedCap} USDC\n• **Destino:** ${destination}\n\nPor proteção patrimonial, operações acima do limite exigem confirmação manual na sua carteira.`
@@ -1314,7 +2427,7 @@ function buildBridgeActionResult({ amount, destination, activeNetwork, isAutonom
 function resolveInvoiceConversation({ activeMessages, lastUserMsg, activeNetwork, isAutonomous, isPt }) {
     if (!lastUserMsg || typeof lastUserMsg !== 'string') return null;
 
-    const isNonInvoiceTopic = /\b(swap|troca|trocar|bridge|ponte|saldo|balance|carteira|wallet|pool|yield|rendimento|liquidez|rede|network|ajuda|help|cancela|cancel|mudei de ideia|changed my mind|pizza|futebol|clima|tempo|receita|filme|m[uú]sica|cotac|pre[cç]o)\b/i.test(lastUserMsg) || Boolean(extractDestinationFromText(lastUserMsg, false)) || Boolean(extractDestinationFromText(lastUserMsg, true));
+    const isNonInvoiceTopic = /\b(swap|troca|trocar|bridge|ponte|saldo|balance|carteira|wallet|depositar|dep[oó]sito|deposit|retirar|sacar|saque|withdraw|agente|agent|aut[oô]nomo|autonomous|limite|teto|cap|pool|yield|rendimento|liquidez|rede|network|ajuda|help|cancela|cancel|mudei de ideia|changed my mind|pizza|futebol|clima|tempo|receita|filme|m[uú]sica|cotac|pre[cç]o)\b/i.test(lastUserMsg) || Boolean(extractDestinationFromText(lastUserMsg, false)) || Boolean(extractDestinationFromText(lastUserMsg, true));
     const trimmed = lastUserMsg.trim();
     const looksLikeQuestion = trimmed.endsWith('?') || /^(?:qual|quais|como|quando|onde|por\s*que|o\s*que|quem|what|how|where|when|why|who|which|can|could|is|are|do|does)\b/i.test(trimmed);
     if (isNonInvoiceTopic || looksLikeQuestion) return null;

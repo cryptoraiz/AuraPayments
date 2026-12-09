@@ -1,4 +1,5 @@
 import { handleAgentChat } from './controllers/agent.js';
+import handleCircleAgentWallet from './controllers/circleWallet.js';
 import { handleUniswapQuote, handleUniswapBuildTx } from './controllers/uniswap.js';
 
 export default async function handler(req, res) {
@@ -60,6 +61,11 @@ export default async function handler(req, res) {
         // POST /api/agent/chat
         if (req.method === 'POST' && pathname === '/api/agent/chat') {
             return await handleAgentChat(req, res);
+        }
+
+        // POST /api/agent/wallet
+        if (req.method === 'POST' && pathname === '/api/agent/wallet') {
+            return await handleCircleAgentWallet(req, res);
         }
 
         // POST /api/relayer/bridge

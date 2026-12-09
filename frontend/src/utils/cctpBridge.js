@@ -1,6 +1,9 @@
 import { encodeFunctionData, getAddress } from 'viem';
 import { ERC20_ABI } from './abis';
 import { BRIDGE_FEE } from '../config/constants';
+import { CHAINS } from '../config/chains';
+import { getTokenBySymbol } from '../config/tokens';
+import { createAgentCircleAdapter } from '../config/circleKit';
 import { saveTrade, savePendingBridge, clearPendingBridge, updateTradeByHash } from './localStorage';
 import { ensureWalletChain } from './chainUtils';
 
@@ -127,15 +130,114 @@ function encodeReceiveMessage(messageHex, attestationHex) {
   });
 }
 
-async function waitForTxReceipt(hash, attempts = 90) {
+const DEST_RPC_MAP = {
+  5042: 'https://rpc.mainnet.arc.io',
+  8453: 'https://mainnet.base.org',
+  42161: 'https://arb1.arbitrum.io/rpc',
+  10: 'https://mainnet.optimism.io',
+  1: 'https://ethereum-rpc.publicnode.com',
+  137: 'https://polygon-bor-rpc.publicnode.com',
+  5042002: 'https://rpc.testnet.arc.io',
+  84532: 'https://sepolia.base.org',
+  421614: 'https://sepolia-rollup.arbitrum.io/rpc',
+  11155420: 'https://sepolia.optimism.io',
+  11155111: 'https://ethereum-sepolia-rpc.publicnode.com',
+};
+
+const CHAIN_RPC_FALLBACKS = {
+  5042: ['https://rpc.mainnet.arc.io', 'https://5042.rpc.thirdweb.com'],
+  8453: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com'],
+  42161: ['https://arb1.arbitrum.io/rpc', 'https://arbitrum-one-rpc.publicnode.com'],
+  10: ['https://mainnet.optimism.io', 'https://optimism-rpc.publicnode.com'],
+  1: ['https://ethereum-rpc.publicnode.com', 'https://1rpc.io/eth'],
+  137: ['https://polygon-bor-rpc.publicnode.com', 'https://1rpc.io/matic'],
+  5042002: ['https://rpc.testnet.arc.io', 'https://arc-testnet-rpc.publicnode.com'],
+  84532: ['https://sepolia.base.org', 'https://base-sepolia-rpc.publicnode.com'],
+  421614: ['https://sepolia-rollup.arbitrum.io/rpc', 'https://arbitrum-sepolia-rpc.publicnode.com'],
+  11155420: ['https://sepolia.optimism.io', 'https://optimism-sepolia-rpc.publicnode.com'],
+  11155111: ['https://ethereum-sepolia-rpc.publicnode.com'],
+};
+
+/**
+ * Reads an ERC-20 token balance directly via CORS-enabled public RPCs without switching the user wallet network.
+ */
+export async function fetchChainErc20Balance(chainId, tokenAddress, userAddress, decimals = 6) {
+  if (!chainId || !tokenAddress || !userAddress) return null;
+  const rpcs = CHAIN_RPC_FALLBACKS[Number(chainId)] || [DEST_RPC_MAP[Number(chainId)]].filter(Boolean);
+  if (rpcs.length === 0) return null;
+
+  const callData = encodeFunctionData({
+    abi: ERC20_ABI,
+    functionName: 'balanceOf',
+    args: [getAddress(userAddress)],
+  });
+
+  for (const rpcUrl of rpcs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2800);
+    try {
+      const res = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'eth_call',
+          params: [{ to: getAddress(tokenAddress), data: callData }, 'latest'],
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const json = await res.json();
+      if (!json?.result || json.error) continue;
+      const raw = BigInt(json.result);
+      const formatted = Number(raw) / (10 ** decimals);
+      return { raw, formatted };
+    } catch (_) {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+/**
+ * Fetches the user's USDC balances across all supported source networks (excluding Arc) for inbound bridge checks.
+ */
+export async function fetchExternalUsdcBalances(userAddress, isTestnet = false) {
+  if (!userAddress) return {};
+  const externalChains = CHAINS.filter((c) => c.isTestnet === isTestnet && c.id !== 5042 && c.id !== 5042002);
+  const results = await Promise.all(
+    externalChains.map(async (c) => {
+      const tok = getTokenBySymbol('USDC', c.id);
+      if (!tok?.address) return [c.name, null];
+      const bal = await fetchChainErc20Balance(c.id, tok.address, userAddress, tok.decimals ?? 6);
+      return [c.name, bal ? bal.formatted : null];
+    })
+  );
+  const out = {};
+  for (const [name, val] of results) {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      out[name] = val;
+    }
+  }
+  return out;
+}
+
+async function waitForTxReceipt(hash, rpcProvider = null, attempts = 90) {
   for (let i = 0; i < attempts; i++) {
     try {
-      const receipt = await window.ethereum.request({
-        method: 'eth_getTransactionReceipt',
-        params: [hash],
-      });
+      const receipt = rpcProvider
+        ? await rpcProvider.getTransactionReceipt(hash)
+        : await window.ethereum.request({
+            method: 'eth_getTransactionReceipt',
+            params: [hash],
+          });
       if (receipt) {
-        if (parseInt(receipt.status, 16) === 0) throw new Error('Transaction reverted on chain.');
+        const failed = typeof receipt.status === 'number'
+          ? receipt.status === 0
+          : parseInt(receipt.status, 16) === 0;
+        if (failed) throw new Error('Transaction reverted on chain.');
         return;
       }
     } catch (err) {
@@ -224,6 +326,8 @@ export async function executeCctpBridge({
   token,
   userAddress,
   receiverAddress,
+  agentPrivateKey = null,
+  agentExecutor = null,
   existingBurnHash = null,
   switchChainAsync,
   onStep,
@@ -235,6 +339,21 @@ export async function executeCctpBridge({
   if (!userAddress) throw new Error('Wallet not connected.');
   const fromChainId = fromChain?.id || 5042002;
   const toChainId = toChain?.id || 11155111;
+
+  const { ethers } = await import('ethers');
+  let agentSigner = null;
+  let srcProvider = null;
+  const srcRpc = DEST_RPC_MAP[fromChainId] || fromChain?.rpcUrls?.default?.http?.[0] || 'https://rpc.mainnet.arc.io';
+  if (agentExecutor?.senderAddress && typeof agentExecutor.executeTx === 'function') {
+    srcProvider = new ethers.JsonRpcProvider(srcRpc);
+  } else if (agentPrivateKey) {
+    createAgentCircleAdapter(agentPrivateKey);
+    srcProvider = new ethers.JsonRpcProvider(srcRpc);
+    agentSigner = new ethers.Wallet(agentPrivateKey, srcProvider);
+  }
+  const hasAutonomousSender = Boolean(agentExecutor || agentSigner);
+  const activeSenderAddress = agentExecutor?.senderAddress || agentSigner?.address || userAddress;
+  const historyOwnerAddress = receiverAddress || userAddress;
 
   const srcMessenger = CHAIN_MESSENGER_MAP[fromChainId] || TOKEN_MESSENGER_V2;
   const dstTransmitter = CHAIN_TRANSMITTER_MAP[toChainId] || MESSAGE_TRANSMITTER_V2;
@@ -256,8 +375,21 @@ export async function executeCctpBridge({
     const decPadded = (decPart + '0'.repeat(decimals)).slice(0, decimals);
     const rawAmount = (BigInt(intPart) * BigInt(10 ** decimals) + BigInt(decPadded || '0')).toString();
 
-    // Ensure wallet is on source chain
-    await ensureWalletChain(fromChainId, switchChainAsync);
+    // Pre-check external ERC-20 balance BEFORE prompting wallet network switch or Approve tx
+    if (fromChainId !== 5042 && fromChainId !== 5042002 && !token.isNative) {
+      const preflightBal = await fetchChainErc20Balance(fromChainId, token.address, activeSenderAddress, decimals);
+      if (preflightBal && preflightBal.raw < BigInt(rawAmount)) {
+        const balStr = preflightBal.formatted.toFixed(2);
+        throw new Error(
+          `Insufficient ${token.symbol || 'USDC'} on ${fromChain?.name || 'source network'} (${balStr} available, ${netBridgeAmt} required).`
+        );
+      }
+    }
+
+    // Ensure browser wallet is on source chain only when signing via extension
+    if (!hasAutonomousSender) {
+      await ensureWalletChain(fromChainId, switchChainAsync);
+    }
 
     // Check allowance
     let currentAllowance = 0n;
@@ -265,12 +397,14 @@ export async function executeCctpBridge({
       const allowanceCallData = encodeFunctionData({
         abi: ERC20_ABI,
         functionName: 'allowance',
-        args: [getAddress(userAddress), getAddress(srcMessenger)],
+        args: [getAddress(activeSenderAddress), getAddress(srcMessenger)],
       });
-      const allowanceHex = await window.ethereum.request({
-        method: 'eth_call',
-        params: [{ to: token.address, data: allowanceCallData }, 'latest'],
-      });
+      const allowanceHex = srcProvider
+        ? await srcProvider.call({ to: token.address, data: allowanceCallData })
+        : await window.ethereum.request({
+            method: 'eth_call',
+            params: [{ to: token.address, data: allowanceCallData }, 'latest'],
+          });
       if (allowanceHex && allowanceHex !== '0x') currentAllowance = BigInt(allowanceHex);
     } catch (allowanceErr) {
       console.warn('[CCTP Bridge] Allowance check fallback:', allowanceErr);
@@ -281,11 +415,34 @@ export async function executeCctpBridge({
       onLog?.(`Approving ${token.symbol || 'USDC'} allowance for Circle TokenMessenger...`);
       const MAX_UINT256_HEX = '0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';
       const approveData = encodeApprove(srcMessenger, MAX_UINT256_HEX);
-      const approveHash = await window.ethereum.request({
-        method: 'eth_sendTransaction',
-        params: [{ from: userAddress, to: token.address, data: approveData }],
-      });
-      await waitForTxReceipt(approveHash);
+      let approveHash;
+      if (agentExecutor) {
+        approveHash = await agentExecutor.executeTx({
+          chainId: fromChainId,
+          to: token.address,
+          data: approveData,
+          value: '0',
+        });
+      } else if (agentSigner) {
+        const estApprove = await srcProvider.estimateGas({
+          from: activeSenderAddress,
+          to: token.address,
+          data: approveData,
+        }).catch(() => 120_000n);
+        const txRes = await agentSigner.sendTransaction({
+          to: token.address,
+          data: approveData,
+          value: 0n,
+          gasLimit: (estApprove * 130n) / 100n,
+        });
+        approveHash = txRes.hash;
+      } else {
+        approveHash = await window.ethereum.request({
+          method: 'eth_sendTransaction',
+          params: [{ from: activeSenderAddress, to: token.address, data: approveData }],
+        });
+      }
+      await waitForTxReceipt(approveHash, srcProvider);
       onLog?.(`Approval confirmed on-chain ✅`);
     }
 
@@ -295,14 +452,36 @@ export async function executeCctpBridge({
     const { maxFee, minFinalityThreshold } = await getCctpFastTransferParams(fromChainId, toChainId, rawAmount);
     const burnData = encodeDepositForBurn(rawAmount, destinationDomain, mintRecipient, token.address, maxFee, minFinalityThreshold);
 
-    const gasLimitHex = await estimateGasWithBuffer({ from: userAddress, to: srcMessenger, data: burnData });
-    activeBurnHash = await window.ethereum.request({
-      method: 'eth_sendTransaction',
-      params: [{ from: userAddress, to: srcMessenger, data: burnData, gas: gasLimitHex }],
-    });
+    if (agentExecutor) {
+      activeBurnHash = await agentExecutor.executeTx({
+        chainId: fromChainId,
+        to: srcMessenger,
+        data: burnData,
+        value: '0',
+      });
+    } else if (agentSigner) {
+      const estBurn = await srcProvider.estimateGas({
+        from: activeSenderAddress,
+        to: srcMessenger,
+        data: burnData,
+      }).catch(() => 300_000n);
+      const txRes = await agentSigner.sendTransaction({
+        to: srcMessenger,
+        data: burnData,
+        value: 0n,
+        gasLimit: (estBurn * 130n) / 100n,
+      });
+      activeBurnHash = txRes.hash;
+    } else {
+      const gasLimitHex = await estimateGasWithBuffer({ from: activeSenderAddress, to: srcMessenger, data: burnData });
+      activeBurnHash = await window.ethereum.request({
+        method: 'eth_sendTransaction',
+        params: [{ from: activeSenderAddress, to: srcMessenger, data: burnData, gas: gasLimitHex }],
+      });
+    }
     onBurnHash?.(activeBurnHash);
     onLog?.(`Burn broadcasted! Hash: ${activeBurnHash.slice(0, 10)}...${activeBurnHash.slice(-6)}`);
-    await waitForTxReceipt(activeBurnHash);
+    await waitForTxReceipt(activeBurnHash, srcProvider);
 
     savePendingBridge({
       burnHash: activeBurnHash,
@@ -312,8 +491,8 @@ export async function executeCctpBridge({
       toChainName: toChain?.name,
       amount,
       tokenSymbol: token?.symbol,
-      userAddress,
-      receiverAddress: receiverAddress || userAddress,
+      userAddress: historyOwnerAddress,
+      receiverAddress: historyOwnerAddress,
       timestamp: Date.now(),
     });
 
@@ -321,7 +500,7 @@ export async function executeCctpBridge({
       id: activeBurnHash,
       type: 'Bridge',
       status: 'pending_attestation',
-      walletAddress: userAddress,
+      walletAddress: historyOwnerAddress,
       chainId: fromChainId,
       tokenIn: token?.symbol,
       tokenOut: token?.symbol,
@@ -349,7 +528,6 @@ export async function executeCctpBridge({
   onStep?.(4);
   onLog?.(`Attestation received! Completing mint on ${toChain?.name || 'destination'}...`);
 
-  const { ethers } = await import('ethers');
   const msgBytes = ethers.getBytes(message);
   const parsedDstDomain = ethers.getNumber(ethers.dataSlice(msgBytes, 8, 12));
   const DOMAIN_TO_CHAIN = { 6: 8453, 26: 5042, 3: 42161, 2: 10, 0: 1, 7: 137 };
@@ -357,19 +535,6 @@ export async function executeCctpBridge({
   const actualDstTransmitter = CHAIN_TRANSMITTER_MAP[actualToChainId] || dstTransmitter;
 
   let alreadyMinted = false;
-  const DEST_RPC_MAP = {
-    5042: 'https://rpc.mainnet.arc.io',
-    8453: 'https://mainnet.base.org',
-    42161: 'https://arb1.arbitrum.io/rpc',
-    10: 'https://mainnet.optimism.io',
-    1: 'https://eth.llamarpc.com',
-    137: 'https://polygon-rpc.com',
-    5042002: 'https://rpc.testnet.arc.io',
-    84532: 'https://sepolia.base.org',
-    421614: 'https://sepolia-rollup.arbitrum.io/rpc',
-    11155420: 'https://sepolia.optimism.io',
-    11155111: 'https://ethereum-sepolia-rpc.publicnode.com',
-  };
   const DEST_USDC_MAP = {
     5042: '0x3600000000000000000000000000000000000000',
     8453: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
@@ -416,10 +581,10 @@ export async function executeCctpBridge({
       const receiveData = encodeReceiveMessage(message, attestation);
       await ensureWalletChain(actualToChainId, switchChainAsync);
 
-      const gasLimitHex = await estimateGasWithBuffer({ from: userAddress, to: actualDstTransmitter, data: receiveData });
+      const gasLimitHex = await estimateGasWithBuffer({ from: historyOwnerAddress, to: actualDstTransmitter, data: receiveData });
       finalReceiveHash = await window.ethereum.request({
         method: 'eth_sendTransaction',
-        params: [{ from: userAddress, to: actualDstTransmitter, data: receiveData, gas: gasLimitHex }],
+        params: [{ from: historyOwnerAddress, to: actualDstTransmitter, data: receiveData, gas: gasLimitHex }],
       });
       onReceiveHash?.(finalReceiveHash);
       await waitForTxReceipt(finalReceiveHash);
@@ -452,7 +617,7 @@ export async function executeCctpBridge({
     } catch (_) {}
   }
 
-  clearPendingBridge(userAddress);
+  clearPendingBridge(historyOwnerAddress);
   updateTradeByHash(activeBurnHash, { status: 'Completed' });
   window.dispatchEvent(new Event('aura:bridge-complete'));
 

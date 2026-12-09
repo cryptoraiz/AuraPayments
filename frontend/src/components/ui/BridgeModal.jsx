@@ -95,7 +95,7 @@ export default function BridgeModal({ isOpen, onClose, amount, fromChain, toChai
       if (hasStartedRef.current) return;
       hasStartedRef.current = true;
 
-      setErrorMsg(''); 
+      setErrorMsg('');
       setReceiveTxHash('');
       const targetBurn = initialBurnTxHash || null;
       if (targetBurn) {
@@ -103,20 +103,26 @@ export default function BridgeModal({ isOpen, onClose, amount, fromChain, toChai
         setCurrentStep(2);
         setStatus('loading');
         executeBridge(targetBurn);
-      } else if (amount && Number(amount) > 0) {
-        setBurnTxHash('');
-        setCurrentStep(0); 
-        setStatus('idle');
-        const t = setTimeout(() => {
-          executeBridge();
-        }, 500);
-        return () => clearTimeout(t);
-      } else {
+        return undefined;
+      }
+      if (amount && Number(amount) > 0) {
         setBurnTxHash('');
         setCurrentStep(0);
         setStatus('idle');
-        setShowRescueInput(true);
+        const t = setTimeout(() => {
+          executeBridge();
+        }, 250);
+        return () => {
+          clearTimeout(t);
+          if (!isExecutingRef.current) {
+            hasStartedRef.current = false;
+          }
+        };
       }
+      setBurnTxHash('');
+      setCurrentStep(0);
+      setStatus('idle');
+      setShowRescueInput(true);
     } else {
       hasStartedRef.current = false;
       isExecutingRef.current = false;
