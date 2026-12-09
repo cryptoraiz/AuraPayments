@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 import { ethers } from 'ethers';
-import { initiateDeveloperControlledWalletsClient } from '@circle-fin/developer-controlled-wallets';
+import * as circleDevWallets from '@circle-fin/developer-controlled-wallets';
+
+const require = createRequire(import.meta.url);
+const initiateDeveloperControlledWalletsClient =
+  circleDevWallets?.initiateDeveloperControlledWalletsClient ||
+  circleDevWallets?.default?.initiateDeveloperControlledWalletsClient ||
+  require('@circle-fin/developer-controlled-wallets')?.initiateDeveloperControlledWalletsClient;
 
 const WALLET_SET_NAME = 'AuraPayments Agents';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
