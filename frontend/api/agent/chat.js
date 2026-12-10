@@ -137,7 +137,7 @@ function normalizeUserTypos(text) {
 function detectPortuguese(messages, extraPattern = null) {
     const joined = (messages || []).map(m => m.content || '').join(' ');
     const normalizedJoined = normalizeUserTypos(joined);
-    const baseRegex = /\b(troca|trocar|quero|gostaria|preciso|muda|mudar|dolar|dólar|pra|para|por|ativo|qual|saldo|rede|enviar|ponte|fatura|cobran[cç]a|cliente|pool|rendimento|liquidez|ajuda|ol[aá]|bom|boa|carteira|quanto|euro|depositar|dep[oó]sito|retirar|sacar|saque|mostre|mostrar|tenho|fundos|agente|limite|teto|aut[oô]nomo|abastecer|trazer|colocar|carregar|recarregar|devolver)\b/i;
+    const baseRegex = /\b(troca|trocar|quero|gostaria|preciso|muda|mudar|dolar|dólar|pra|para|por|ativo|qual|saldo|rede|enviar|ponte|fatura|cobran[cç]a|cliente|pool|rendimento|liquidez|ajuda|op[cç][oõ]es|opcoes|menu|ol[aá]|bom|boa|carteira|quanto|euro|depositar|dep[oó]sito|retirar|sacar|saque|mostre|mostrar|tenho|fundos|agente|limite|teto|aut[oô]nomo|abastecer|trazer|colocar|carregar|recarregar|devolver)\b/i;
     if (baseRegex.test(joined) || baseRegex.test(normalizedJoined)) return true;
     return extraPattern ? (extraPattern.test(joined) || extraPattern.test(normalizedJoined)) : false;
 }
@@ -807,7 +807,32 @@ export async function handleAgentChat(req, res) {
         const priorIntentMessages = activeMessages.length > 1 ? activeMessages.slice(0, -1) : [];
         const priorContext = findPreviousContext(priorIntentMessages, isTestnet);
 
-        // 0. Quick Portfolio / Supply Wallet / Inbound Bridge & Ambiguous Withdraw Clarifications
+        // 0. Quick Portfolio / Help Options / Supply Wallet / Inbound Bridge & Ambiguous Withdraw Clarifications
+        const isHelpOptionsQuery = /\b(op[cç][oõ]es|opcoes|menu|ajuda|help|o\s+que\s+(?:voc[eê]\s+|vc\s+)?(?:faz|pode\s+fazer)|what\s+can\s+you\s+do|capabilities|comandos)\b/i.test(prompt)
+            && !/\b(swap|troca|trocar|bridge|ponte|depositar|deposit|retirar|sacar|withdraw|abastecer|fund|saldo|saldos|balance|balances|fatura|invoice)\b/i.test(prompt);
+        if (isHelpOptionsQuery) {
+            const menuChoices = [
+                { label: isPt ? 'Saldo' : 'Balances', value: isPt ? 'qual meu saldo' : 'show my balances', emoji: '📊', tone: 'emerald' },
+                { label: 'Swap', value: isPt ? 'quero fazer um swap' : 'swap tokens', emoji: '🔄', tone: 'cyan' },
+                { label: 'Bridge CCTP', value: isPt ? 'quero fazer bridge CCTP' : 'bridge USDC via CCTP', emoji: '🌉', tone: 'purple' },
+                { label: 'Deposit', value: isPt ? 'fazer deposito na Agent Wallet' : 'deposit to Agent Wallet', emoji: '⬆️', tone: 'blue' },
+                { label: isPt ? 'Fatura' : 'Invoice', value: isPt ? 'quero criar uma fatura' : 'create an invoice', emoji: '🧾', tone: 'amber' },
+            ];
+            return res.status(200).json({
+                success: true,
+                engine: "help_menu",
+                message: {
+                    role: "assistant",
+                    content: isPt
+                        ? `⚡ **Escolha o que deseja fazer:**`
+                        : `⚡ **Choose what you'd like to do:**`,
+                    choices: menuChoices,
+                },
+                action: null,
+                choices: menuChoices,
+            });
+        }
+
         const isPortfolioQuery = /\b(saldo|saldos|sadlo|balance|balances|quanto\s+(?:eu\s+)?tenho|me\s+mostre\s+(?:o\s+)?saldo|show\s+(?:my\s+)?balances?|portfolio|portifolio)\b/i.test(prompt)
             && !/\b(swap|troca|trocar|bridge|ponte|depositar|deposit|retirar|sacar|withdraw|abastecer|fund)\b/i.test(prompt);
         if (isPortfolioQuery) {
@@ -2172,7 +2197,7 @@ async function handleDeterministicIntent(messages, userAddress, activeNetwork, a
 
 function extractDestinationFromText(text, isTestnet = false) {
     if (!text || typeof text !== 'string') return null;
-    const lower = text.toLowerCase().trim();
+    const lower = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
     if (/\b(?:polygon|matic|poly|pol)\b/i.test(lower)) return isTestnet ? 'Base Sepolia' : 'Polygon';
     if (/\b(?:optimism|optimistic|opt|op|op\s*mainnet)\b/i.test(lower)) return isTestnet ? 'Optimism Sepolia' : 'Optimism';
     if (/\b(?:arbitrum|arb|arbitrum\s*one|arb1)\b/i.test(lower)) return isTestnet ? 'Arbitrum Sepolia' : 'Arbitrum One';
