@@ -443,43 +443,125 @@ function resolveAgentWalletContext(agentWalletRaw, isMainnet = true) {
     };
 }
 
-function buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt }) {
+function buildPortfolioResponse({ userAddress, balances, externalBalances = null, agentInfo, activeNetwork, activeChainId, isMainnet, isPt }) {
     const mainSummary = getFundedAssetsSummary(balances, isMainnet);
+    const isTestnet = !isMainnet;
+
+    const toVisualAssets = (fundedList, allowZeroFallback = false) => {
+        const source = Array.isArray(fundedList) && fundedList.length > 0
+            ? fundedList
+            : (allowZeroFallback ? [{ symbol: 'USDC', balance: 0, formatted: '0.00', zero: true }] : []);
+        return source.map((a) => {
+            const meta = TOKEN_VISUAL_META[a.symbol] || { iconImg: '/tokens/usdc.svg', tone: 'blue' };
+            return {
+                symbol: a.symbol,
+                balance: Number(a.balance || 0),
+                formatted: a.formatted,
+                iconImg: meta.iconImg,
+                zero: Boolean(a.zero),
+            };
+        });
+    };
+
+    const mainAssets = userAddress ? toVisualAssets(mainSummary.funded, true) : [];
+    const agentAssets = agentInfo.exists ? toVisualAssets(agentInfo.summary.funded, false) : [];
+
+    const extNetOrder = isTestnet
+        ? ['Base Sepolia', 'Arbitrum Sepolia', 'Optimism Sepolia', 'Ethereum Sepolia']
+        : ['Base', 'Arbitrum One', 'Optimism', 'Ethereum', 'Polygon'];
+    const externalNetworks = extNetOrder
+        .map((net) => {
+            const rawBal = externalBalances && typeof externalBalances[net] === 'number'
+                ? Number(externalBalances[net])
+                : 0;
+            if (!Number.isFinite(rawBal) || Math.floor((rawBal + 1e-12) * 100) < 1) return null;
+            const meta = NETWORK_VISUAL_META[net] || { iconImg: '/chains/base.svg', tone: 'blue' };
+            return {
+                network: net,
+                balance: rawBal,
+                formatted: formatBalanceForDisplay(rawBal, 'USDC'),
+                iconImg: meta.iconImg,
+            };
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.balance - a.balance);
+
     const agentStatusText = agentInfo.unlocked
-        ? (isPt ? 'Ativa / Desbloqueada' : 'Active / Unlocked')
+        ? (isPt ? 'Ativa' : 'Active')
         : agentInfo.exists
-            ? (isPt ? 'Criada (Sessão bloqueada)' : 'Created (Session locked)')
-            : (isPt ? 'Não criada ainda' : 'Not created yet');
+            ? (isPt ? 'Bloqueada' : 'Locked')
+            : (isPt ? 'Inativa' : 'Setup');
 
-    if (isPt) {
-        const lines = [
-            `📊 **Saldos na ${activeNetwork}:**`,
-            `• **Main Wallet** (${userAddress ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : 'Não conectada'}): ${userAddress ? mainSummary.listText : 'Conecte sua carteira'}`,
-            `• **Agent Wallet** (${agentInfo.address ? `${agentInfo.address.slice(0, 6)}...${agentInfo.address.slice(-4)} — ` : ''}${agentStatusText}): ${agentInfo.exists ? agentInfo.summary.listText : '—'}`,
-        ];
-        if (!userAddress) {
-            lines.push(`\nConecte sua carteira para visualizar seus saldos em tempo real.`);
-        } else if (agentInfo.exists && agentInfo.summary.funded.length > 0) {
-            lines.push(`\nVocê pode fazer um **Deposit** da Main para a Agent Wallet, **Withdraw** da Agent para a Main, ou um **Swap** / **Bridge**.`);
-        } else {
-            lines.push(`\nSe quiser usar o Modo Autônomo sem popups, posso abrir a aba **Deposit** para você enviar fundos para a Agent Wallet.`);
-        }
-        return { content: lines.join('\n'), action: null };
-    }
-
-    const lines = [
-        `📊 **Wallet Balances on ${activeNetwork}:**`,
-        `• **Main Wallet** (${userAddress ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : 'Not connected'}): ${userAddress ? mainSummary.listText : 'Connect your wallet'}`,
-        `• **Agent Wallet** (${agentInfo.address ? `${agentInfo.address.slice(0, 6)}...${agentInfo.address.slice(-4)} — ` : ''}${agentStatusText}): ${agentInfo.exists ? agentInfo.summary.listText : '—'}`,
-    ];
     if (!userAddress) {
-        lines.push(`\nPlease connect your wallet to view live balances.`);
-    } else if (agentInfo.exists && agentInfo.summary.funded.length > 0) {
-        lines.push(`\nYou can **Deposit** to the Agent Wallet, **Withdraw** back to your Main Wallet, or run a **Swap** / **Bridge**.`);
-    } else {
-        lines.push(`\nWant to fund your Agent Wallet for zero-popup Autonomous trades? Just say how much and which token to deposit.`);
+        return {
+            content: isPt
+                ? `📊 **Saldos na ${activeNetwork}:**\nConecte sua carteira para visualizar seus saldos em tempo real.`
+                : `📊 **Balances on ${activeNetwork}:**\nConnect your wallet to view your live balances.`,
+            action: null,
+            choices: null,
+        };
     }
-    return { content: lines.join('\n'), action: null };
+
+    const choices = [
+        {
+            label: 'Deposit',
+            value: isPt ? 'fazer deposito na Agent Wallet' : 'deposit to Agent Wallet',
+            emoji: '⬆️',
+            tone: 'emerald',
+        },
+        ...(agentInfo.exists && agentInfo.summary.funded.length > 0
+            ? [{
+                label: 'Withdraw',
+                value: isPt ? 'retirar da Agent Wallet' : 'withdraw from Agent Wallet',
+                emoji: '⬇️',
+                tone: 'blue',
+            }]
+            : []),
+        {
+            label: 'Swap',
+            value: isPt ? 'quero fazer um swap' : 'swap tokens',
+            emoji: '🔄',
+            tone: 'cyan',
+        },
+        {
+            label: 'Bridge',
+            value: isPt ? 'quero fazer bridge CCTP' : 'bridge USDC via CCTP',
+            emoji: '🌉',
+            tone: 'purple',
+        },
+    ];
+
+    return {
+        content: isPt
+            ? `📊 **Saldos na ${activeNetwork}:**`
+            : `📊 **Balances on ${activeNetwork}:**`,
+        action: {
+            action: 'SHOW_STATS',
+            payload: {
+                network: activeNetwork,
+                chainId: activeChainId,
+                networkIcon: '/chains/arc.svg',
+                mainWallet: {
+                    address: userAddress,
+                    assets: mainAssets,
+                },
+                agentWallet: {
+                    exists: Boolean(agentInfo.exists),
+                    unlocked: Boolean(agentInfo.unlocked),
+                    address: agentInfo.address || null,
+                    statusLabel: agentStatusText,
+                    assets: agentAssets,
+                },
+                externalNetworks,
+                labels: {
+                    empty: isPt ? 'Sem saldo' : 'No funds yet',
+                    setup: isPt ? 'Ative via Deposit' : 'Activate via Deposit',
+                    otherNetworks: isPt ? 'Outras redes' : 'Other networks',
+                },
+            },
+        },
+        choices,
+    };
 }
 
 function buildAgentFundResult({ amount, tokenSymbol, mainBalances, agentInfo, userAddress, activeNetwork, isMainnet, isPt }) {
@@ -715,10 +797,19 @@ export async function handleAgentChat(req, res) {
         const priorContext = findPreviousContext(priorIntentMessages, isTestnet);
 
         // 0. Quick Portfolio / Supply Wallet / Inbound Bridge & Ambiguous Withdraw Clarifications
-        const isPortfolioQuery = /\b(saldo|saldos|balance|balances|quanto\s+(?:eu\s+)?tenho|me\s+mostre\s+o?\s*saldo|show\s+(?:my\s+)?balances?|portfolio)\b/i.test(prompt)
+        const isPortfolioQuery = /\b(saldo|saldos|sadlo|balance|balances|quanto\s+(?:eu\s+)?tenho|me\s+mostre\s+(?:o\s+)?saldo|show\s+(?:my\s+)?balances?|portfolio|portifolio)\b/i.test(prompt)
             && !/\b(swap|troca|trocar|bridge|ponte|depositar|deposit|retirar|sacar|withdraw|abastecer|fund)\b/i.test(prompt);
         if (isPortfolioQuery) {
-            const pRes = buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+            const pRes = buildPortfolioResponse({
+                userAddress,
+                balances,
+                externalBalances: externalBalances || null,
+                agentInfo,
+                activeNetwork,
+                activeChainId,
+                isMainnet,
+                isPt,
+            });
             return res.status(200).json({
                 success: true,
                 engine: "portfolio_stats",
@@ -1149,7 +1240,7 @@ export async function handleAgentChat(req, res) {
         // 5. TIER 1: OpenAI API (gpt-4o-mini)
         if (process.env.OPENAI_API_KEY) {
             try {
-                const openaiResult = await callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous, capAmount, formattedCap);
+                const openaiResult = await callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous, capAmount, formattedCap, externalBalances || null);
                 return res.status(200).json({
                     success: true,
                     engine: "aura-core",
@@ -1170,7 +1261,7 @@ export async function handleAgentChat(req, res) {
         // 6. TIER 2: Google Gemini API (gemini-1.5-flash)
         if (process.env.GEMINI_API_KEY) {
             try {
-                const geminiResult = await callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous, capAmount, formattedCap);
+                const geminiResult = await callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous, capAmount, formattedCap, externalBalances || null);
                 return res.status(200).json({
                     success: true,
                     engine: "aura-core",
@@ -1189,7 +1280,7 @@ export async function handleAgentChat(req, res) {
         }
 
         // 7. TIER 3: Deterministic Fallback Engine
-        const fallbackResult = await handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, agentInfo, isAutonomous, capAmount, formattedCap);
+        const fallbackResult = await handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, agentInfo, isAutonomous, capAmount, formattedCap, externalBalances || null);
         return res.status(200).json({
             success: true,
             engine: fallbackResult.isGeneric ? "deterministic_generic" : "deterministic",
@@ -1266,7 +1357,7 @@ async function handleSwapToolCall({ args, messages, activeNetwork, isMainnet, is
     return await buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
 }
 
-async function callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
+async function callOpenAIEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00", externalBalances = null) {
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) throw new Error("OPENAI_API_KEY not configured.");
 
@@ -1544,7 +1635,7 @@ CRITICAL SYSTEM RULES:
             };
         } else if (fnName === "get_portfolio_stats") {
             const isPt = detectPortuguese(messages);
-            return buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+            return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
         } else if (fnName === "prepare_agent_fund") {
             const isPt = detectPortuguese(messages);
             return buildAgentFundResult({
@@ -1601,7 +1692,7 @@ CRITICAL SYSTEM RULES:
     };
 }
 
-async function callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
+async function callGeminiEngine(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, balanceSummary, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00", externalBalances = null) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) throw new Error("GEMINI_API_KEY not configured.");
 
@@ -1798,7 +1889,7 @@ CRITICAL RULES:
             });
         } else if (fnName === "get_portfolio_stats") {
             const isPt = detectPortuguese(messages);
-            return buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+            return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
         } else if (fnName === "prepare_agent_fund") {
             const isPt = detectPortuguese(messages);
             return buildAgentFundResult({
@@ -1850,7 +1941,7 @@ CRITICAL RULES:
     };
 }
 
-async function handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00") {
+async function handleDeterministicIntent(messages, userAddress, activeNetwork, activeChainId, formattedBalance, balances, agentInfo, isAutonomous = false, capAmount = 10, formattedCap = "10.00", externalBalances = null) {
     const activeMessages = getActiveIntentMessages(messages);
     const lastUserMsg = messages.filter(m => m.role === 'user').pop()?.content || "";
     const prompt = lastUserMsg.trim().toLowerCase();
@@ -1922,8 +2013,8 @@ async function handleDeterministicIntent(messages, userAddress, activeNetwork, a
         });
     }
 
-    if (/\b(saldo|saldos|balance|balances|portfolio|quanto\s+tenho)\b/i.test(prompt)) {
-        return buildPortfolioResponse({ userAddress, balances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+    if (/\b(saldo|saldos|sadlo|balance|balances|portfolio|portifolio|quanto\s+tenho)\b/i.test(prompt)) {
+        return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
     }
 
     if (/\b(safe\s*cap|teto|limite\s+de\s+gasto)\b/i.test(prompt) && /\b(mudar|alterar|ajustar|configurar|set|change|update|aumentar|diminuir)\b/i.test(prompt)) {

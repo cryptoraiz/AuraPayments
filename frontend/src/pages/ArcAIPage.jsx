@@ -261,7 +261,23 @@ export default function ArcAIPage() {
   });
   const [isLimitModalOpen, setIsLimitModalOpen] = useState(false);
   const [customLimitInput, setCustomLimitInput] = useState('10');
+  const [resetUsageOnSave, setResetUsageOnSave] = useState(false);
   const [tokenUsdRates, setTokenUsdRates] = useState({ USDC: 1, USDT: 1, EURC: null, cirBTC: null });
+
+  const openLimitModal = (initialVal = spendingLimit) => {
+    const numVal = Number(initialVal) || spendingLimit;
+    setCustomLimitInput(String(numVal));
+    setResetUsageOnSave(spentAmount >= numVal);
+    setIsLimitModalOpen(true);
+  };
+
+  const handleLimitInputChange = (valStr) => {
+    setCustomLimitInput(valStr);
+    const parsed = parseFloat(valStr);
+    if (!isNaN(parsed) && parsed > 0) {
+      setResetUsageOnSave(spentAmount >= parsed);
+    }
+  };
 
   const remainingLimit = Math.max(0, spendingLimit - spentAmount);
 
@@ -396,7 +412,7 @@ export default function ArcAIPage() {
     try {
       let data = null;
       let latestExtBalances = externalBalances;
-      if (address && isConnected && /(?:abast|abate|carreg|fund|top\s*up|traz|pont|bridg|arbit|optim|ether|polyg|base)/i.test(textToSend)) {
+      if (address && isConnected && /(?:abast|abate|carreg|fund|top\s*up|traz|pont|bridg|arbit|optim|ether|polyg|base|saldo|saldos|sadlo|balance|balances|portfolio|portifolio|quanto\s+(?:eu\s+)?tenho|meus\s+ativos)/i.test(textToSend)) {
         latestExtBalances = await refreshExternalBalances(false);
       }
       const payloadBody = {
@@ -1122,8 +1138,7 @@ export default function ArcAIPage() {
     if (actionDetails.action === 'UI_AGENT_CAP') {
       const { spendingLimit: reqCap } = actionDetails.payload || {};
       if (!isAutonomousMode) setIsAutonomousMode(true);
-      setCustomLimitInput(reqCap ? String(reqCap) : String(spendingLimit));
-      setIsLimitModalOpen(true);
+      openLimitModal(reqCap || spendingLimit);
       addLog('[POLICY] Opening Safe Cap configuration...');
       return;
     }
@@ -1331,7 +1346,9 @@ export default function ArcAIPage() {
           } scrollbar-thin scrollbar-thumb-dark-border scrollbar-track-transparent min-h-0`}>
             {messages.map((msg, idx) => (
               <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div className={`max-w-[85%] rounded-2xl ${
+                <div className={`${
+                  msg.action?.action === 'SHOW_STATS' ? 'w-full max-w-[94%] sm:max-w-[560px]' : 'max-w-[85%]'
+                } rounded-2xl ${
                   isNotebook ? 'p-2.5 sm:p-3' : 'p-4'
                 } shadow-lg ${
                   msg.role === 'user' 
@@ -1350,6 +1367,147 @@ export default function ArcAIPage() {
                       </span>
                     ))}
                   </div>
+
+                  {/* Visual Portfolio Snapshot Card */}
+                  {msg.role === 'assistant' && msg.action?.action === 'SHOW_STATS' && msg.action?.payload && (() => {
+                    const pf = msg.action.payload;
+                    const labels = pf.labels || {};
+                    const mainW = pf.mainWallet || {};
+                    const agentW = pf.agentWallet || {};
+                    const shortAddr = (a) => (a ? `${a.slice(0, 6)}...${a.slice(-4)}` : null);
+                    const walletCards = [
+                      {
+                        key: 'main',
+                        title: 'Main Wallet',
+                        address: mainW.address,
+                        assets: Array.isArray(mainW.assets) ? mainW.assets : [],
+                        statusLabel: null,
+                        dotCls: 'bg-slate-400',
+                        badgeCls: '',
+                        cardCls: 'bg-[#080d16]/90 border-white/10',
+                        rowCls: 'bg-white/[0.03] border-white/[0.06]',
+                        emptyText: labels.empty || 'No funds yet',
+                      },
+                      {
+                        key: 'agent',
+                        title: 'Agent Wallet',
+                        address: agentW.address,
+                        assets: Array.isArray(agentW.assets) ? agentW.assets : [],
+                        statusLabel: agentW.statusLabel || null,
+                        dotCls: agentW.unlocked
+                          ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                          : agentW.exists
+                            ? 'bg-amber-400'
+                            : 'bg-slate-500',
+                        badgeCls: agentW.unlocked
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : agentW.exists
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            : 'bg-white/5 text-slate-400 border-white/10',
+                        cardCls: agentW.unlocked
+                          ? 'bg-gradient-to-b from-emerald-500/[0.09] to-[#080d16]/95 border-emerald-500/30'
+                          : agentW.exists
+                            ? 'bg-gradient-to-b from-amber-500/[0.07] to-[#080d16]/95 border-amber-500/25'
+                            : 'bg-[#080d16]/70 border-white/10 border-dashed',
+                        rowCls: agentW.unlocked
+                          ? 'bg-emerald-500/[0.05] border-emerald-500/15'
+                          : 'bg-white/[0.03] border-white/[0.06]',
+                        emptyText: agentW.exists ? (labels.empty || 'No funds yet') : (labels.setup || 'Activate via Deposit'),
+                      },
+                    ];
+
+                    return (
+                      <div className={`${isNotebook ? 'mt-2 space-y-2' : 'mt-2.5 space-y-2.5'}`}>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {walletCards.map((card) => {
+                            const copyKey = card.address ? `${card.key}:${card.address}` : null;
+                            return (
+                              <div
+                                key={card.key}
+                                className={`rounded-xl border ${isNotebook ? 'p-2.5' : 'p-3'} ${card.cardCls} flex flex-col justify-between gap-2`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className={`w-2 h-2 rounded-full shrink-0 ${card.dotCls}`} />
+                                      <span className="text-xs font-bold text-white truncate">{card.title}</span>
+                                    </div>
+                                    {card.address && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          navigator.clipboard.writeText(card.address);
+                                          setCopiedHash(copyKey);
+                                          setTimeout(() => setCopiedHash(null), 1800);
+                                        }}
+                                        title={card.address}
+                                        className="group mt-0.5 inline-flex items-center gap-1 text-[10px] font-mono text-slate-400 hover:text-slate-200 transition-colors"
+                                      >
+                                        <span className={copiedHash === copyKey ? 'text-emerald-400 font-sans font-semibold' : ''}>
+                                          {copiedHash === copyKey ? 'Copied!' : shortAddr(card.address)}
+                                        </span>
+                                        {copiedHash !== copyKey && (
+                                          <svg className="w-2.5 h-2.5 opacity-55 group-hover:opacity-100 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                                            <path strokeLinecap="round" strokeLinejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                                          </svg>
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {card.statusLabel && (
+                                    <span className={`px-1.5 py-0.5 rounded-md border text-[10px] font-bold leading-none shrink-0 ${card.badgeCls}`}>
+                                      {card.statusLabel}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {card.assets.length > 0 ? (
+                                  <div className="space-y-1.5">
+                                    {card.assets.map((asset) => (
+                                      <div
+                                        key={asset.symbol}
+                                        className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border ${card.rowCls}`}
+                                      >
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          <img src={asset.iconImg} alt={asset.symbol} className="w-4 h-4 rounded-full shrink-0" />
+                                          <span className="text-xs font-semibold text-slate-200">{asset.symbol}</span>
+                                        </div>
+                                        <span className={`text-xs font-bold tabular-nums tracking-tight whitespace-nowrap ${asset.zero ? 'text-slate-400' : 'text-white'}`}>
+                                          {asset.formatted}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="px-2 py-2 rounded-lg border border-white/[0.05] bg-white/[0.02] text-[11px] font-medium text-slate-400 text-center">
+                                    {card.emptyText}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {Array.isArray(pf.externalNetworks) && pf.externalNetworks.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-2 rounded-xl bg-[#080d16]/70 border border-white/[0.08]">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">
+                              {labels.otherNetworks || 'Other networks'}:
+                            </span>
+                            {pf.externalNetworks.map((ext) => (
+                              <span
+                                key={ext.network}
+                                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-white/[0.04] border border-white/[0.08] text-[11px] font-semibold text-slate-200 whitespace-nowrap"
+                              >
+                                <img src={ext.iconImg} alt={ext.network} className="w-3.5 h-3.5 rounded-full shrink-0" />
+                                <span>{ext.network}</span>
+                                <span className="text-white font-bold tabular-nums">{ext.formatted} USDC</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Interactive Visual Option Chips (with asset & network logos) */}
                   {msg.role === 'assistant' && Array.isArray(msg.choices) && msg.choices.length > 0 && idx === messages.length - 1 && (
@@ -1869,20 +2027,28 @@ export default function ArcAIPage() {
                   <>
 
                     <button
-                      onClick={() => {
-                        setCustomLimitInput(String(spendingLimit));
-                        setIsLimitModalOpen(true);
-                      }}
-                      className={`w-full flex items-center justify-between ${isNotebook ? 'px-2.5 py-1.5 rounded-lg' : 'px-3 py-2 rounded-xl'} bg-dark-input hover:bg-dark-border border border-emerald-500/25 hover:border-emerald-500/50 transition-all`}
+                      onClick={() => openLimitModal(spendingLimit)}
+                      className={`w-full flex items-center justify-between ${isNotebook ? 'px-2.5 py-1.5 rounded-lg' : 'px-3 py-2 rounded-xl'} border transition-all ${
+                        spentAmount >= spendingLimit
+                          ? 'bg-amber-500/5 hover:bg-amber-500/10 border-amber-500/40 hover:border-amber-400/60'
+                          : 'bg-dark-input hover:bg-dark-border border-emerald-500/25 hover:border-emerald-500/50'
+                      }`}
                     >
                       <div className="flex items-center gap-2">
-                        <svg className={`${isNotebook ? 'w-2.5 h-2.5' : 'w-3.5 h-3.5'} text-emerald-400/60 shrink-0`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <svg className={`${isNotebook ? 'w-2.5 h-2.5' : 'w-3.5 h-3.5'} ${spentAmount >= spendingLimit ? 'text-amber-400' : 'text-emerald-400/60'} shrink-0`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
                         </svg>
                         <span className={`${isNotebook ? 'text-[8px]' : 'text-[10px]'} font-semibold text-dark-muted uppercase tracking-wider`}>Safe Cap</span>
                       </div>
-                      <div className="flex items-baseline gap-1" title={`Used: ${spentAmount.toFixed(2)} of ${spendingLimit.toFixed(0)} USDC`}>
-                        <span className={`${isNotebook ? 'text-xs' : 'text-sm'} font-black text-white`}>
+                      <div
+                        className="flex items-baseline gap-1"
+                        title={
+                          spentAmount >= spendingLimit
+                            ? `Cap reached (${spentAmount.toFixed(2)} / ${spendingLimit.toFixed(0)} USDC) — click to adjust or reset`
+                            : `Used: ${spentAmount.toFixed(2)} of ${spendingLimit.toFixed(0)} USDC`
+                        }
+                      >
+                        <span className={`${isNotebook ? 'text-xs' : 'text-sm'} font-black ${spentAmount >= spendingLimit ? 'text-amber-400' : 'text-white'}`}>
                           {spentAmount > 0 ? spentAmount.toFixed(2) : '0.00'}
                         </span>
                         <span className={`${isNotebook ? 'text-[7px]' : 'text-[9px]'} font-bold text-dark-muted`}>
@@ -2073,6 +2239,7 @@ export default function ArcAIPage() {
         onAgentLocked={() => {
           clearCachedAgentSession(address);
           setUnlockedAgent(null);
+          setSpentAmount(0);
           addLog('[AGENT WALLET] Session locked.');
         }}
         onRefreshBalances={refetchAllBalances}
@@ -2155,7 +2322,11 @@ export default function ArcAIPage() {
                 </div>
                 <div className="w-full h-2 rounded-full bg-white/5 overflow-hidden">
                   <div
-                    className="h-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all duration-300"
+                    className={`h-full transition-all duration-300 ${
+                      spentAmount >= spendingLimit
+                        ? 'bg-gradient-to-r from-amber-500 to-red-500'
+                        : 'bg-gradient-to-r from-emerald-500 to-teal-400'
+                    }`}
                     style={{
                       width: `${spendingLimit > 0 ? Math.min(100, (spentAmount / spendingLimit) * 100) : 0}%`
                     }}
@@ -2171,7 +2342,7 @@ export default function ArcAIPage() {
                     <button
                       key={preset}
                       type="button"
-                      onClick={() => setCustomLimitInput(String(preset))}
+                      onClick={() => handleLimitInputChange(String(preset))}
                       className={`py-1.5 rounded-lg text-xs font-bold border transition-all ${
                         Number(customLimitInput) === preset
                           ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 shadow-sm'
@@ -2185,7 +2356,7 @@ export default function ArcAIPage() {
               </div>
 
               {/* Custom Input */}
-              <div className="mb-5">
+              <div className="mb-4">
                 <label className="block text-xs font-semibold text-dark-muted mb-2">Custom Amount</label>
                 <div className="relative">
                   <input
@@ -2194,7 +2365,7 @@ export default function ArcAIPage() {
                     max="1000"
                     step="0.5"
                     value={customLimitInput}
-                    onChange={(e) => setCustomLimitInput(e.target.value)}
+                    onChange={(e) => handleLimitInputChange(e.target.value)}
                     placeholder="Ex: 15"
                     className="w-full bg-[#080d16] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm font-semibold text-white placeholder-gray-500 focus:outline-none focus:border-emerald-500/50 focus:ring-1 focus:ring-emerald-500/50"
                   />
@@ -2204,36 +2375,64 @@ export default function ArcAIPage() {
                 </div>
               </div>
 
-              {/* Notice */}
-              <div className="p-3 rounded-xl bg-blue-500/5 border border-blue-500/20 text-xs text-blue-300/90 leading-relaxed mb-5">
-                Transactions within your available cap execute seamlessly in Autonomous Mode. Larger or out-of-policy transactions always require manual approval.
-              </div>
+              {/* Policy / Reset Cycle Choice */}
+              {spentAmount > 0 ? (() => {
+                const draftCap = parseFloat(customLimitInput);
+                const effectiveCap = !isNaN(draftCap) && draftCap > 0 ? draftCap : spendingLimit;
+                const exceedsDraft = spentAmount >= effectiveCap;
+                const previewAvail = resetUsageOnSave ? effectiveCap : Math.max(0, effectiveCap - spentAmount);
+                return (
+                  <label
+                    className={`mb-5 p-3 rounded-xl border flex items-start gap-2.5 cursor-pointer transition-colors ${
+                      exceedsDraft && !resetUsageOnSave
+                        ? 'bg-amber-500/10 border-amber-500/35'
+                        : 'bg-[#080d16] border-white/10 hover:border-emerald-500/35'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={resetUsageOnSave}
+                      onChange={(e) => setResetUsageOnSave(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded accent-emerald-500 shrink-0 cursor-pointer"
+                    />
+                    <div className="min-w-0 text-xs leading-snug">
+                      <div className="font-bold text-white">
+                        Start fresh cycle (reset {spentAmount.toFixed(2)} USDC spent)
+                      </div>
+                      <div className={`mt-0.5 font-medium ${exceedsDraft && !resetUsageOnSave ? 'text-amber-300' : 'text-emerald-400/90'}`}>
+                        {resetUsageOnSave
+                          ? `Available after save: ${effectiveCap.toFixed(2)} USDC`
+                          : exceedsDraft
+                            ? '0.00 USDC left until usage is reset'
+                            : `Available after save: ${previewAvail.toFixed(2)} USDC`}
+                      </div>
+                    </div>
+                  </label>
+                );
+              })() : (
+                <div className="p-3 rounded-xl bg-blue-500/5 border border-blue-500/20 text-xs text-blue-300/90 leading-relaxed mb-5">
+                  Transactions within your available cap execute seamlessly in Autonomous Mode. Larger or out-of-policy transactions always require manual approval.
+                </div>
+              )}
 
               {/* Action Buttons */}
               <div className="flex items-center gap-2.5">
-                {spentAmount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSpentAmount(0);
-                      addLog('[POLICY] Session usage history reset to zero.');
-                    }}
-                    className="px-3.5 py-2.5 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 text-xs font-semibold text-gray-300 hover:text-white transition-all"
-                  >
-                    Reset Usage
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => {
                     const parsed = parseFloat(customLimitInput);
                     if (!isNaN(parsed) && parsed > 0) {
                       setSpendingLimit(parsed);
-                      addLog(`[POLICY] Safe Cap updated to ${parsed.toFixed(2)} USDC.`);
+                      if (resetUsageOnSave) {
+                        setSpentAmount(0);
+                        addLog(`[POLICY] Safe Cap updated to ${parsed.toFixed(2)} USDC (usage reset to 0.00).`);
+                      } else {
+                        addLog(`[POLICY] Safe Cap updated to ${parsed.toFixed(2)} USDC.`);
+                      }
                       setIsLimitModalOpen(false);
                     }
                   }}
-                  className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-xs font-bold text-white shadow-lg shadow-emerald-500/20 transition-all active:scale-98"
+                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-xs font-bold text-white shadow-lg shadow-emerald-500/20 transition-all active:scale-98"
                 >
                   Save Cap
                 </button>
