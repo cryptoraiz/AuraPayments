@@ -1344,11 +1344,19 @@ export default function ArcAIPage() {
           <div className={`flex-1 overflow-y-auto ${
             isNotebook ? 'p-2.5 sm:p-3 space-y-2' : 'p-6 space-y-4'
           } scrollbar-thin scrollbar-thumb-dark-border scrollbar-track-transparent min-h-0`}>
-            {messages.map((msg, idx) => (
+            {messages.map((msg, idx) => {
+              const opAct = msg.action?.action;
+              const isVisualOpCard = msg.role === 'assistant'
+                && ['UI_AGENT_FUND', 'UI_AGENT_WITHDRAW', 'UI_PREPARE_SWAP', 'UI_PREPARE_BRIDGE', 'UI_GENERATE_INVOICE'].includes(opAct)
+                && !msg.action?.payload?.openModalOnly;
+              const bubbleWidthCls = opAct === 'SHOW_STATS'
+                ? 'w-full max-w-[94%] sm:max-w-[560px]'
+                : isVisualOpCard
+                  ? 'w-full max-w-[94%] sm:max-w-[460px]'
+                  : 'max-w-[85%]';
+              return (
               <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div className={`${
-                  msg.action?.action === 'SHOW_STATS' ? 'w-full max-w-[94%] sm:max-w-[560px]' : 'max-w-[85%]'
-                } rounded-2xl ${
+                <div className={`${bubbleWidthCls} rounded-2xl ${
                   isNotebook ? 'p-2.5 sm:p-3' : 'p-4'
                 } shadow-lg ${
                   msg.role === 'user' 
@@ -1509,6 +1517,171 @@ export default function ArcAIPage() {
                     );
                   })()}
 
+                  {/* Visual Operation Preview Card (Deposit, Withdraw, Swap, Bridge, Invoice) */}
+                  {isVisualOpCard && msg.action?.payload && (() => {
+                    const p = msg.action.payload;
+                    const opTokenIcon = (sym) => {
+                      const s = String(sym || 'USDC').toUpperCase();
+                      if (s === 'CIRBTC') return '/cirbtc.svg';
+                      if (s === 'EURC') return '/tokens/eurc.svg';
+                      if (s === 'USDT') return '/tokens/usdt.svg';
+                      return '/tokens/usdc.svg';
+                    };
+                    const opChainIcon = (net) => {
+                      const n = String(net || '').toLowerCase();
+                      if (n.includes('base')) return '/chains/base.svg';
+                      if (n.includes('arbitrum')) return '/chains/arbitrum.svg';
+                      if (n.includes('optimism')) return '/chains/optimism.svg';
+                      if (n.includes('ethereum')) return '/chains/ethereum.svg';
+                      if (n.includes('polygon')) return '/chains/polygon.svg';
+                      return '/chains/arc.svg';
+                    };
+                    const activeNet = p.network || networkName || 'Arc Mainnet';
+
+                    if (opAct === 'UI_GENERATE_INVOICE') {
+                      const curr = p.currency || 'USDC';
+                      return (
+                        <div className={`${isNotebook ? 'mt-2 p-2.5 space-y-2' : 'mt-2.5 p-3 space-y-2.5'} rounded-xl bg-[#080d16]/90 border border-white/10`}>
+                          <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-white/[0.03] border border-white/[0.06]">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <img src={opTokenIcon(curr)} alt={curr} className="w-5 h-5 rounded-full shrink-0" />
+                              <span className="text-sm font-extrabold text-white tabular-nums whitespace-nowrap">
+                                {p.amount} {curr}
+                              </span>
+                            </div>
+                            {p.invoiceId && (
+                              <span className="px-2 py-0.5 rounded-md bg-white/[0.05] border border-white/10 text-[10px] font-mono text-slate-300 shrink-0">
+                                {p.invoiceId}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300 px-1">
+                            <span className="truncate font-semibold text-white">{p.clientName || 'Web3 Client'}</span>
+                            <span className="inline-flex items-center gap-1.5 text-slate-400 shrink-0 whitespace-nowrap">
+                              <img src={opChainIcon(activeNet)} alt={activeNet} className="w-3.5 h-3.5 rounded-full shrink-0" />
+                              <span>{activeNet}</span>
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    let fromNode = null;
+                    let toNode = null;
+                    let accentBorder = 'border-white/10';
+                    let arrowTone = 'text-blue-400';
+                    let footerRight = (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 shrink-0 whitespace-nowrap">
+                        <img src={opChainIcon(activeNet)} alt={activeNet} className="w-3.5 h-3.5 rounded-full shrink-0" />
+                        <span>{activeNet}</span>
+                      </span>
+                    );
+
+                    if (opAct === 'UI_AGENT_FUND' || opAct === 'UI_AGENT_WITHDRAW') {
+                      const isFund = opAct === 'UI_AGENT_FUND';
+                      accentBorder = isFund ? 'border-emerald-500/25' : 'border-blue-500/25';
+                      arrowTone = isFund ? 'text-emerald-400' : 'text-blue-400';
+                      const mainNode = { dotCls: 'bg-slate-400', label: 'Main Wallet', boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      const agentNode = { dotCls: 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.7)]', label: 'Agent Wallet', boxCls: 'bg-emerald-500/[0.07] border-emerald-500/25' };
+                      fromNode = isFund ? mainNode : agentNode;
+                      toNode = isFund ? agentNode : mainNode;
+                    } else if (opAct === 'UI_PREPARE_SWAP') {
+                      accentBorder = p.isAutonomous ? 'border-emerald-500/25' : 'border-cyan-500/25';
+                      arrowTone = p.isAutonomous ? 'text-emerald-400' : 'text-cyan-400';
+                      const fromSym = p.from || 'USDC';
+                      const toSym = p.to || 'EURC';
+                      fromNode = { img: opTokenIcon(fromSym), label: `${p.amount} ${fromSym}`, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      toNode = { img: opTokenIcon(toSym), label: toSym, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      if (p.usdcEquivalent !== null && p.usdcEquivalent !== undefined && String(fromSym).toUpperCase() !== 'USDC') {
+                        footerRight = (
+                          <span className="text-[11px] font-semibold text-slate-300 tabular-nums whitespace-nowrap">
+                            ≈ {Number(p.usdcEquivalent).toFixed(2)} USDC
+                          </span>
+                        );
+                      } else if (p.isAutonomous) {
+                        footerRight = (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-bold text-emerald-300 whitespace-nowrap">
+                            Safe Cap OK
+                          </span>
+                        );
+                      }
+                    } else if (opAct === 'UI_PREPARE_BRIDGE') {
+                      const isInbound = p.direction === 'inbound';
+                      const extNet = p.destination || 'Base';
+                      accentBorder = p.isAutonomous ? 'border-emerald-500/25' : 'border-purple-500/25';
+                      arrowTone = p.isAutonomous ? 'text-emerald-400' : 'text-blue-400';
+                      if (isInbound) {
+                        fromNode = { img: opChainIcon(extNet), label: extNet, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                        toNode = p.targetWallet === 'agent'
+                          ? { dotCls: 'bg-emerald-400', label: 'Agent Wallet', boxCls: 'bg-emerald-500/[0.07] border-emerald-500/25' }
+                          : { dotCls: 'bg-slate-400', label: 'Main Wallet', boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      } else {
+                        fromNode = { img: opChainIcon(activeNet), label: activeNet, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                        toNode = { img: opChainIcon(extNet), label: extNet, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      }
+                      footerRight = p.isAutonomous ? (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-bold text-emerald-300 whitespace-nowrap">
+                          Circle CCTP · Safe Cap
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-semibold text-slate-400 whitespace-nowrap">
+                          Circle CCTP (1:1)
+                        </span>
+                      );
+                    }
+
+                    const sym = opAct === 'UI_PREPARE_BRIDGE' ? 'USDC' : (p.tokenSymbol || p.from || 'USDC');
+                    const withdrawAssets = opAct === 'UI_AGENT_WITHDRAW' && p.withdrawAll && Array.isArray(p.assets) ? p.assets : null;
+
+                    return (
+                      <div className={`${isNotebook ? 'mt-2 p-2.5 space-y-2' : 'mt-2.5 p-3 space-y-2.5'} rounded-xl bg-[#080d16]/90 border ${accentBorder}`}>
+                        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+                          {[fromNode, toNode].map((node, nIdx) => (
+                            <div key={nIdx} className="contents">
+                              {nIdx === 1 && (
+                                <span className={`text-xs font-bold ${arrowTone} select-none`}>➔</span>
+                              )}
+                              <div className={`flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border min-w-0 ${node.boxCls}`}>
+                                {node.img ? (
+                                  <img src={node.img} alt={node.label} className="w-4 h-4 rounded-full shrink-0" />
+                                ) : (
+                                  <span className={`w-2 h-2 rounded-full shrink-0 ${node.dotCls}`} />
+                                )}
+                                <span className="text-xs font-bold text-white truncate">{node.label}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.06]">
+                          {opAct === 'UI_PREPARE_SWAP' ? (
+                            <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 truncate">
+                              <img src={opChainIcon(activeNet)} alt={activeNet} className="w-3.5 h-3.5 rounded-full shrink-0" />
+                              <span className="truncate">{activeNet}</span>
+                            </span>
+                          ) : withdrawAssets && withdrawAssets.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              {withdrawAssets.map((wa) => (
+                                <span key={wa.symbol} className="inline-flex items-center gap-1 text-xs font-bold text-white tabular-nums whitespace-nowrap">
+                                  <img src={opTokenIcon(wa.symbol)} alt={wa.symbol} className="w-3.5 h-3.5 rounded-full shrink-0" />
+                                  <span>{wa.formatted} {wa.symbol}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <img src={opTokenIcon(sym)} alt={sym} className="w-4 h-4 rounded-full shrink-0" />
+                              <span className="text-xs font-extrabold text-white tabular-nums whitespace-nowrap">
+                                {p.amount ? `${p.amount} ${sym}` : (p.summaryText || sym)}
+                              </span>
+                            </div>
+                          )}
+                          {footerRight}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Interactive Visual Option Chips (with asset & network logos) */}
                   {msg.role === 'assistant' && Array.isArray(msg.choices) && msg.choices.length > 0 && idx === messages.length - 1 && (
                     <div className={`${isNotebook ? 'mt-2.5 gap-1.5' : 'mt-3 gap-2'} flex flex-wrap`}>
@@ -1546,7 +1719,7 @@ export default function ArcAIPage() {
                   
                   {/* Action Execution Button */}
                   {msg.action && msg.action.action !== 'SHOW_STATS' && (
-                    <div className={`${isNotebook ? 'mt-2.5 pt-2.5' : 'mt-4 pt-4'} border-t border-dark-border/50`}>
+                    <div className={`${isVisualOpCard ? (isNotebook ? 'mt-2' : 'mt-2.5') : `${isNotebook ? 'mt-2.5 pt-2.5' : 'mt-4 pt-4'} border-t border-dark-border/50`}`}>
                       {(() => {
                         const isThisExecuting = executingMsgIdx === idx;
                         const isActionExecuted = executedActions.has(idx);
@@ -1900,7 +2073,8 @@ export default function ArcAIPage() {
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
             <div ref={messagesEndRef} />
           </div>
 

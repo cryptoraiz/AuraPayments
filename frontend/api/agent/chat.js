@@ -346,8 +346,8 @@ function buildInboundBridgeResponse({ amount = null, sourceNetwork = null, targe
 
     return {
         content: isPt
-            ? `🌉 **Ponte para ${walletLabel} Pronta:**\n\n• **Origem:** ${sourceNetwork}\n• **Destino:** ${walletLabel}${shortAddr ? ` (${shortAddr})` : ''} na ${activeNetwork}\n• **Valor:** ${numAmt} USDC\n\nClique abaixo para confirmar na sua carteira:`
-            : `🌉 **Bridge to ${walletLabel} Ready:**\n\n• **From:** ${sourceNetwork}\n• **To:** ${walletLabel}${shortAddr ? ` (${shortAddr})` : ''} on ${activeNetwork}\n• **Amount:** ${numAmt} USDC\n\nClick below to review and confirm:`,
+            ? `🌉 **Ponte para ${walletLabel}:**`
+            : `🌉 **Bridge to ${walletLabel}:**`,
         action: {
             action: 'UI_PREPARE_BRIDGE',
             payload: {
@@ -355,6 +355,7 @@ function buildInboundBridgeResponse({ amount = null, sourceNetwork = null, targe
                 destination: sourceNetwork,
                 direction: 'inbound',
                 targetWallet: resolvedTarget,
+                targetAddress: shortAddr,
                 network: activeNetwork,
                 isAutonomous: false,
             },
@@ -631,8 +632,8 @@ function buildAgentFundResult({ amount, tokenSymbol, mainBalances, agentInfo, us
 
     return {
         content: isPt
-            ? `⚡ **Depósito para Agent Wallet Pronto:**\n\n• **Origem:** Main Wallet\n• **Destino:** Agent Wallet\n• **Valor:** ${parsedAmt} ${normToken}\n• **Rede:** ${activeNetwork}\n\nClique abaixo para confirmar o envio na sua carteira.`
-            : `⚡ **Agent Wallet Deposit Ready:**\n\n• **From:** Main Wallet\n• **To:** Agent Wallet\n• **Amount:** ${parsedAmt} ${normToken}\n• **Network:** ${activeNetwork}\n\nClick below to confirm Deposit.`,
+            ? `⚡ **Depósito para Agent Wallet:**`
+            : `⚡ **Agent Wallet Deposit:**`,
         action: { action: 'UI_AGENT_FUND', payload: { tokenSymbol: normToken, amount: parsedAmt, network: activeNetwork } },
     };
 }
@@ -696,9 +697,19 @@ function buildAgentWithdrawResult({ amount, tokenSymbol, withdrawAll = false, ta
     if (withdrawAll) {
         return {
             content: isPt
-                ? `💸 **Retirada Completa da Agent Wallet:**\n\n• **Saldo disponível:** ${agentInfo.summary.listText}\n• **Destino:** Main Wallet\n\nClique abaixo para abrir a tela de retirada.`
-                : `💸 **Withdraw All Agent Funds:**\n\n• **Available:** ${agentInfo.summary.listText}\n• **Destination:** Main Wallet\n\nClick below to review and withdraw to your Main Wallet.`,
-            action: { action: 'UI_AGENT_WITHDRAW', payload: { withdrawAll: true, tokenSymbol: agentInfo.summary.funded[0]?.symbol || 'USDC', amount: null, network: activeNetwork } },
+                ? `💸 **Retirada Completa da Agent Wallet:**`
+                : `💸 **Withdraw All Agent Funds:**`,
+            action: {
+                action: 'UI_AGENT_WITHDRAW',
+                payload: {
+                    withdrawAll: true,
+                    tokenSymbol: agentInfo.summary.funded[0]?.symbol || 'USDC',
+                    amount: null,
+                    summaryText: agentInfo.summary.plainText,
+                    assets: agentInfo.summary.funded.map((a) => ({ symbol: a.symbol, formatted: a.formatted })),
+                    network: activeNetwork,
+                },
+            },
         };
     }
 
@@ -743,8 +754,8 @@ function buildAgentWithdrawResult({ amount, tokenSymbol, withdrawAll = false, ta
 
     return {
         content: isPt
-            ? `💸 **Retirada da Agent Wallet Pronta:**\n\n• **Origem:** Agent Wallet\n• **Destino:** Main Wallet\n• **Valor:** ${parsedAmt} ${normToken}\n\nClique abaixo para confirmar a retirada.`
-            : `💸 **Agent Wallet Withdrawal Ready:**\n\n• **From:** Agent Wallet\n• **To:** Main Wallet\n• **Amount:** ${parsedAmt} ${normToken}\n\nClick below to open Withdraw and confirm.`,
+            ? `💸 **Retirada da Agent Wallet:**`
+            : `💸 **Agent Wallet Withdrawal:**`,
         action: { action: 'UI_AGENT_WITHDRAW', payload: { tokenSymbol: normToken, amount: parsedAmt, withdrawAll: false, network: activeNetwork } },
     };
 }
@@ -966,19 +977,19 @@ export async function handleAgentChat(req, res) {
                         action: bridgeRes.action
                     });
                 } else if (!hasLlmEngine) {
-                    const destList = isTestnet
-                        ? "Base Sepolia, Arbitrum Sepolia, Optimism Sepolia, Ethereum Sepolia"
-                        : "Base, Arbitrum One, Optimism, Ethereum, Polygon";
+                    const netChoices = buildNetworkChoices(isTestnet);
                     return res.status(200).json({
                         success: true,
                         engine: "ask_destination",
                         message: {
                             role: "assistant",
                             content: isPt
-                                ? `Perfeito! Para qual rede você deseja enviar os **${amount} USDC** via Circle CCTP?\n\n• Escolha entre: **${destList}**`
-                                : `Got it! Which destination network would you like to bridge the **${amount} USDC** to via Circle CCTP?\n\n• Choose from: **${destList}**`
+                                ? `🌉 **Bridge CCTP:** para qual rede deseja enviar **${amount} USDC**?`
+                                : `🌉 Which network do you want to **bridge ${amount} USDC** to?`,
+                            choices: netChoices,
                         },
-                        action: null
+                        action: null,
+                        choices: netChoices,
                     });
                 }
             } else {
@@ -1161,17 +1172,23 @@ export async function handleAgentChat(req, res) {
                         resolvedFrom = bareToken;
                         resolvedTo = prevTokens.to;
                     } else if (!hasLlmEngine) {
-                        const otherChoices = formatTokenList(supportedTokens.filter(t => t !== bareToken), isPt);
+                        const targetChoices = buildTokenChoices(
+                            supportedTokens.filter(t => t !== bareToken),
+                            balances,
+                            isPt ? `trocar ${bareToken} por` : `swap ${bareToken} for`
+                        );
                         return res.status(200).json({
                             success: true,
                             engine: "clarify_swap_direction",
                             message: {
                                 role: "assistant",
                                 content: isPt
-                                    ? `Você quer **trocar ${bareToken}** por qual ativo (${otherChoices}) ou **receber ${bareToken}** em troca de qual token — e qual o **valor**?`
-                                    : `Would you like to **swap ${bareToken}** for another token (${otherChoices}), or **receive ${bareToken}** in exchange for one — and what **amount**?`
+                                    ? `🔄 Quer **trocar ${bareToken}** por qual ativo?`
+                                    : `🔄 Which asset do you want to receive for **${bareToken}**?`,
+                                choices: targetChoices,
                             },
-                            action: null
+                            action: null,
+                            choices: targetChoices,
                         });
                     }
                 }
@@ -1208,30 +1225,42 @@ export async function handleAgentChat(req, res) {
                         action: null
                     });
                 } else if (!hasLlmEngine && resolvedTo && !resolvedFrom) {
-                    const srcChoices = formatTokenList(supportedTokens.filter(t => t !== resolvedTo), isPt);
+                    const srcTokenChoices = buildTokenChoices(
+                        supportedTokens.filter(t => t !== resolvedTo),
+                        balances,
+                        isPt ? `de` : `from`
+                    );
                     return res.status(200).json({
                         success: true,
                         engine: "ask_swap_source",
                         message: {
                             role: "assistant",
                             content: isPt
-                                ? `Perfeito! Você quer receber **${resolvedTo}** em troca de qual token (${srcChoices}) e qual **valor**?`
-                                : `Got it! Which token would you like to swap to receive **${resolvedTo}** (${srcChoices}), and what **amount**?`
+                                ? `🔄 Qual token deseja usar para receber **${resolvedTo}**?`
+                                : `🔄 Which token do you want to swap to receive **${resolvedTo}**?`,
+                            choices: srcTokenChoices,
                         },
-                        action: null
+                        action: null,
+                        choices: srcTokenChoices,
                     });
                 } else if (!hasLlmEngine && resolvedFrom && !resolvedTo) {
-                    const dstChoices = formatTokenList(supportedTokens.filter(t => t !== resolvedFrom), isPt);
+                    const dstTokenChoices = buildTokenChoices(
+                        supportedTokens.filter(t => t !== resolvedFrom),
+                        balances,
+                        isPt ? `para` : `to`
+                    );
                     return res.status(200).json({
                         success: true,
                         engine: "ask_swap_target",
                         message: {
                             role: "assistant",
                             content: isPt
-                                ? `Perfeito! Você quer trocar **${resolvedFrom}** por qual token (${dstChoices}) e qual **valor**?`
-                                : `Got it! Which token would you like to receive in exchange for **${resolvedFrom}** (${dstChoices}), and what **amount**?`
+                                ? `🔄 Para qual ativo quer trocar **${resolvedFrom}**?`
+                                : `🔄 Which asset do you want to receive for **${resolvedFrom}**?`,
+                            choices: dstTokenChoices,
                         },
-                        action: null
+                        action: null,
+                        choices: dstTokenChoices,
                     });
                 }
             }
@@ -2038,11 +2067,13 @@ async function handleDeterministicIntent(messages, userAddress, activeNetwork, a
     const pairInPrompt = extractSwapPair(lastUserMsg, isMainnet);
     if (/swap|trade|troca|trocar/i.test(prompt) || pairInPrompt) {
         if (isMainnet && (prompt.includes('usdt') || prompt.includes('tether'))) {
+            const availChoices = buildTokenChoices(['USDC', 'EURC', 'cirBTC'], balances);
             return {
                 content: isPt
-                    ? `⚠️ O token **USDT** ainda não existe na rede principal (**Arc Mainnet**). Ele está disponível apenas na Arc Testnet.\n\n• Tokens disponíveis para troca na Arc Mainnet: **USDC**, **EURC** e **cirBTC**.\n\nQual par e valor você gostaria de trocar na Arc Mainnet?`
-                    : `⚠️ The token **USDT** is not yet available on **Arc Mainnet** (it is only deployed on Arc Testnet).\n\n• Available tokens on Arc Mainnet: **USDC**, **EURC**, and **cirBTC**.\n\nWhich pair and amount would you like to swap on Arc Mainnet?`,
-                action: null
+                    ? `⚠️ **USDT** ainda não existe na **Arc Mainnet**. Escolha um dos ativos disponíveis:`
+                    : `⚠️ **USDT** is not available on **Arc Mainnet** yet. Choose an available asset:`,
+                action: null,
+                choices: availChoices,
             };
         }
 
@@ -2341,7 +2372,7 @@ function findPreviousSwapTokens(messages, isMainnet = true) {
                 const prevAssistant = i > 0 ? messages[i - 1] : null;
                 if (bare && prevAssistant?.role === 'assistant') {
                     const prevTxt = prevAssistant.content || '';
-                    if (/exchange for your|trocar seus|qual ativo você gostaria de trocar/i.test(prevTxt)) {
+                    if (/exchange for your|trocar seus|qual ativo você gostaria de trocar|por qual ativo|which asset do you want to receive for/i.test(prevTxt)) {
                         to = bare;
                     }
                 }
@@ -2447,20 +2478,20 @@ async function buildSwapActionResult({ amount, from, to, activeNetwork, isAutono
     let content = '';
     if (isWithinCap) {
         content = isPt
-            ? `⚡ **Transação dentro do Teto Seguro (${amount} ${from}${equivTag}):**\n\n• **Trocar:** ${amount} ${from}${equivTag}\n• **Receber:** ${to}\n• **Rede:** ${activeNetwork}\n\nOperação aprovada pelo limite configurado. Clique abaixo para executar.`
-            : `⚡ **Autonomous Safety Cap Approved (${amount} ${from}${equivTag}):**\n\n• **Swap:** ${amount} ${from}${equivTag}\n• **Receive:** ${to}\n• **Network:** ${activeNetwork}\n\nApproved within your spending policy. Click below to execute.`;
+            ? `⚡ **Swap Autônomo Aprovado:**`
+            : `⚡ **Autonomous Swap Approved:**`;
     } else if (isAutonomous && !priced) {
         content = isPt
-            ? `⚠️ **Cotação em USD indisponível no momento:**\n\n• **Trocar:** ${amount} ${from}\n• **Receber:** ${to}\n• **Rede:** ${activeNetwork}\n\nPara proteger seu Safe Cap, confirme manualmente na sua carteira.`
-            : `⚠️ **Live USD Rate Unavailable:**\n\n• **Swap:** ${amount} ${from}\n• **Receive:** ${to}\n• **Network:** ${activeNetwork}\n\nTo protect your Safe Cap, please confirm manually in your wallet.`;
+            ? `⚠️ **Cotação em USD indisponível:**\nConfirme manualmente na carteira para proteger seu Safe Cap.`
+            : `⚠️ **Live USD Rate Unavailable:**\nConfirm manually in your wallet to protect your Safe Cap.`;
     } else if (isAutonomous && effectiveUsd > capAmount) {
         content = isPt
-            ? `⚠️ **Teto de Segurança Excedido:**\n\n• **Solicitado:** ${amount} ${from}${equivTag}\n• **Teto Disponível:** ${formattedCap} USDC\n• **Rede:** ${activeNetwork}\n\nPor proteção patrimonial, operações acima do limite exigem confirmação manual na sua carteira.`
-            : `⚠️ **Safety Spending Cap Exceeded:**\n\n• **Requested:** ${amount} ${from}${equivTag}\n• **Available Cap:** ${formattedCap} USDC\n• **Network:** ${activeNetwork}\n\nFor security, transactions above your allowance require manual wallet confirmation.`;
+            ? `⚠️ **Teto de Segurança Excedido (${formattedCap} USDC):**\nOperações acima do limite exigem confirmação manual.`
+            : `⚠️ **Safety Cap Exceeded (${formattedCap} USDC):**\nOperations above your limit require manual confirmation.`;
     } else {
         content = isPt
-            ? `🔄 **Transação de Troca Preparada:**\n\n• **Trocar:** ${amount} ${from}\n• **Receber:** ${to}\n• **Rede:** ${activeNetwork}\n\nRevise a cotação e confirme com segurança.`
-            : `🔄 **Swap Transaction Prepared:**\n\n• **Swap:** ${amount} ${from}\n• **Receive:** ${to}\n• **Network:** ${activeNetwork}\n\nPlease review quote and confirm securely.`;
+            ? `🔄 **Swap Preparado:**`
+            : `🔄 **Swap Prepared:**`;
     }
 
     return {
@@ -2488,16 +2519,16 @@ function buildBridgeActionResult({ amount, destination, activeNetwork, isAutonom
     let content = '';
     if (isWithinCap) {
         content = isPt
-            ? `⚡ **Ponte dentro do Teto Seguro (${amount} USDC):**\n\n• **Valor:** ${amount} USDC\n• **Destino:** ${destination}\n• **Origem:** ${activeNetwork}\n\nOperação aprovada pelo limite configurado. Clique abaixo para executar.`
-            : `⚡ **Autonomous Safety Cap Approved (${amount} USDC):**\n\n• **Amount:** ${amount} USDC\n• **Destination:** ${destination}\n• **Source Network:** ${activeNetwork}\n\nApproved within your spending policy. Click below to execute.`;
+            ? `⚡ **Ponte Autônoma Aprovada:**`
+            : `⚡ **Autonomous Bridge Approved:**`;
     } else if (isAutonomous && numAmt > capAmount) {
         content = isPt
-            ? `⚠️ **Teto de Segurança Excedido:**\n\n• **Solicitado:** ${amount} USDC\n• **Teto Disponível:** ${formattedCap} USDC\n• **Destino:** ${destination}\n\nPor proteção patrimonial, operações acima do limite exigem confirmação manual na sua carteira.`
-            : `⚠️ **Safety Spending Cap Exceeded:**\n\n• **Requested:** ${amount} USDC\n• **Available Cap:** ${formattedCap} USDC\n• **Destination:** ${destination}\n\nFor security, transactions above your allowance require manual wallet confirmation.`;
+            ? `⚠️ **Teto de Segurança Excedido (${formattedCap} USDC):**\nOperações acima do limite exigem confirmação manual.`
+            : `⚠️ **Safety Cap Exceeded (${formattedCap} USDC):**\nOperations above your limit require manual confirmation.`;
     } else {
         content = isPt
-            ? `🌉 **Ponte Cross-Chain (CCTP) Preparada:**\n\n• **Valor:** ${amount} USDC\n• **Destino:** ${destination}\n• **Rede de Origem:** ${activeNetwork}\n\nClique no botão abaixo para revisar e iniciar a transferência via bridge.`
-            : `🌉 **Cross-Chain Bridge (CCTP) Prepared:**\n\n• **Amount:** ${amount} USDC\n• **Destination:** ${destination}\n• **Source Network:** ${activeNetwork}\n\nPlease click below to review and initiate the liquidity bridge.`;
+            ? `🌉 **Ponte CCTP Preparada:**`
+            : `🌉 **Cross-Chain Bridge Prepared:**`;
     }
 
     return {
@@ -2661,11 +2692,11 @@ function buildInvoiceActionResult({ amount, currency, clientName, description, a
 
     const content = isAutonomous
         ? (isPt
-            ? `⚡ **Fatura B2B Pronta no Modo Autônomo:**\n\n• **Valor:** ${finalAmt} ${finalCurr}\n• **Cliente:** ${finalClient}\n• **ID:** INV-${shortId}\n• **Rede:** ${activeNetwork}\n\nClique abaixo para gerar o link de pagamento direto pelo chat.`
-            : `⚡ **Autonomous B2B Invoice Ready:**\n\n• **Amount:** ${finalAmt} ${finalCurr}\n• **Client:** ${finalClient}\n• **Invoice ID:** INV-${shortId}\n• **Network:** ${activeNetwork}\n\nClick below to generate the payment link directly in chat.`)
+            ? `⚡ **Fatura B2B Autônoma:**`
+            : `⚡ **Autonomous B2B Invoice:**`)
         : (isPt
-            ? `🧾 **Fatura B2B Preparada:**\n\n• **Valor:** ${finalAmt} ${finalCurr}\n• **Cliente:** ${finalClient}\n• **ID:** INV-${shortId}\n• **Rede:** ${activeNetwork}\n\nClique abaixo para revisar e emitir no gerador de faturas.`
-            : `🧾 **B2B Invoice Prepared:**\n\n• **Amount:** ${finalAmt} ${finalCurr}\n• **Client:** ${finalClient}\n• **Invoice ID:** INV-${shortId}\n• **Network:** ${activeNetwork}\n\nClick below to review and create in the invoice generator.`);
+            ? `🧾 **Fatura B2B Preparada:**`
+            : `🧾 **B2B Invoice Prepared:**`);
 
     return {
         content,
