@@ -288,6 +288,178 @@ function buildSupplyWalletResponse({ tokenHint = null, targetWallet = null, user
     return { content, action: null, choices };
 }
 
+function resolveOpSourceBalance({ tokenSymbol, mainBalances, agentInfo, isAutonomous, isMainnet, sourceWallet = null }) {
+    const norm = normalizeTokenSymbol(tokenSymbol) || 'USDC';
+    const useAgent = sourceWallet === 'agent' || (!sourceWallet && isAutonomous && isMainnet && agentInfo?.unlocked);
+    if (useAgent) {
+        return { balance: Number(agentInfo?.balances?.[norm] ?? 0), walletSource: 'Agent Wallet', sourceWallet: 'agent' };
+    }
+    return { balance: Number(mainBalances?.[norm] ?? 0), walletSource: 'Main Wallet', sourceWallet: 'main' };
+}
+
+function findSelectedSourceWallet(messages) {
+    if (!Array.isArray(messages)) return null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const msg = messages[i];
+        if (msg.action?.action === 'UI_WALLET_CHOICE') {
+            break;
+        }
+        if (msg.action?.payload?.sourceWallet === 'agent' || msg.action?.payload?.sourceWallet === 'main') {
+            return msg.action.payload.sourceWallet;
+        }
+        if (msg.role === 'user') {
+            const txt = (msg.content || '').trim();
+            const isExplicitMain = /\b(main\s*wallet|carteira\s*principal|minha\s*principal|pela\s*main|com\s+(?:a\s+)?main|usando\s+(?:a\s+)?main|using\s+main)\b/i.test(txt)
+                || /^main$/i.test(txt);
+            const isTransferCtx = /\b(depositar|dep[oó]sito|deposit|add\s*funds|retirar|sacar|saque|withdraw|abastecer|carregar|fund)\b/i.test(txt);
+            const isExplicitAgent = !isTransferCtx && (
+                /\b(agent\s*wallet|carteira\s*do\s*agente|pela\s*agent|com\s+(?:a\s+)?agent|usando\s+(?:a\s+)?agent|using\s+agent)\b/i.test(txt)
+                || /^agent(?:e)?$/i.test(txt)
+            );
+            if (isExplicitMain) return 'main';
+            if (isExplicitAgent) return 'agent';
+            if (/\b(?:swap|trade|troca|trocar|bridge|ponte|cctp)\b/i.test(txt)
+                && !/\b(main|agent|agente|principal)\b/i.test(txt)
+                && !extractSwapPair(txt, true)
+                && !extractSwapPair(txt, false)
+                && !extractFromTokenPreposition(txt, true)
+                && !extractToTokenPreposition(txt, true)
+                && !extractDestinationFromText(txt, false)
+                && !extractDestinationFromText(txt, true)) {
+                break;
+            }
+        }
+    }
+    return null;
+}
+
+function shouldAskCopilotWallet({ isAutonomous, isMainnet, opType = 'swap', agentInfo, sourceWallet }) {
+    if (isAutonomous || sourceWallet) return false;
+    if (!agentInfo?.exists || !agentInfo?.summary?.funded?.length) return false;
+    return opType === 'bridge' || isMainnet;
+}
+
+function buildCopilotWalletChoiceResponse({
+    opType = 'swap',
+    amount = null,
+    from = null,
+    to = null,
+    destination = null,
+    mainSummary,
+    agentInfo,
+    isPt = false,
+}) {
+    const buildVal = (walletTag) => {
+        if (opType === 'bridge') {
+            const parts = ['bridge'];
+            if (amount) parts.push(String(amount), 'USDC');
+            if (destination) parts.push(isPt ? 'para' : 'to', destination);
+            parts.push(isPt ? 'com' : 'using', walletTag);
+            return parts.join(' ');
+        }
+        const parts = ['swap'];
+        if (amount) parts.push(String(amount));
+        if (from && to) {
+            parts.push(from, isPt ? 'por' : 'for', to);
+        } else if (from) {
+            parts.push(isPt ? `de ${from}` : `from ${from}`);
+        } else if (to) {
+            parts.push(isPt ? `para ${to}` : `to ${to}`);
+        }
+        parts.push(isPt ? 'com' : 'using', walletTag);
+        return parts.join(' ');
+    };
+
+    const routeHint = opType === 'bridge'
+        ? (destination ? ` (${amount ? `${amount} USDC ` : ''}➔ ${destination})` : '')
+        : (from && to ? ` (${amount ? `${amount} ` : ''}${from} ➔ ${to})` : from ? ` (${from})` : '');
+
+    const content = opType === 'bridge'
+        ? (isPt
+            ? `👛 **Qual carteira quer usar para a Bridge CCTP${routeHint}?**`
+            : `👛 **Which wallet would you like to bridge from${routeHint}?**`)
+        : (isPt
+            ? `👛 **Qual carteira quer usar para o Swap${routeHint}?**`
+            : `👛 **Which wallet would you like to swap from${routeHint}?**`);
+
+    const choices = [
+        {
+            emoji: '💳',
+            label: 'Main Wallet',
+            sublabel: mainSummary?.plainText || '0.00 USDC',
+            value: buildVal('Main Wallet'),
+            tone: 'blue',
+        },
+        {
+            iconImg: '/aura-icon.svg',
+            label: 'Agent Wallet',
+            sublabel: agentInfo?.summary?.plainText || '0.00 USDC',
+            value: buildVal('Agent Wallet'),
+            tone: 'emerald',
+        },
+    ];
+
+    return {
+        content,
+        action: {
+            action: 'UI_WALLET_CHOICE',
+            payload: { mode: opType, amount, from, to, destination },
+        },
+        choices,
+    };
+}
+
+function buildAmountPromptResponse({
+    mode,
+    tokenSymbol = 'USDC',
+    fromLabel,
+    toLabel,
+    balance = null,
+    walletSource = null,
+    sourceWallet = null,
+    activeNetwork = 'Arc Mainnet',
+    extraChoices = [],
+    fallbackChoices = null,
+    isPt = false,
+}) {
+    const norm = normalizeTokenSymbol(tokenSymbol) || 'USDC';
+    const hasBal = balance !== null && balance !== undefined && Number.isFinite(Number(balance));
+    const formattedBal = hasBal ? formatBalanceForDisplay(balance, norm) : null;
+
+    const titles = {
+        swap: isPt ? `🔄 **Quanto de ${norm} quer trocar?**` : `🔄 **How much ${norm} would you like to swap?**`,
+        bridge: isPt ? `🌉 **Quanto de ${norm} quer enviar?**` : `🌉 **How much ${norm} would you like to bridge?**`,
+        inbound_bridge: isPt ? `🌉 **Quanto de ${norm} deseja trazer?**` : `🌉 **How much ${norm} would you like to bring?**`,
+        deposit: isPt ? `⬆️ **Quanto de ${norm} quer depositar?**` : `⬆️ **How much ${norm} would you like to deposit?**`,
+        withdraw: isPt ? `⬇️ **Quanto de ${norm} quer retirar?**` : `⬇️ **How much ${norm} would you like to withdraw?**`,
+    };
+
+    const finalChoices = extraChoices.length > 0
+        ? extraChoices
+        : (!hasBal && fallbackChoices ? fallbackChoices : []);
+
+    return {
+        content: titles[mode] || titles.swap,
+        action: {
+            action: 'UI_AMOUNT_PROMPT',
+            payload: {
+                mode,
+                tokenSymbol: norm,
+                fromLabel,
+                toLabel,
+                targetWallet: mode === 'inbound_bridge' ? (toLabel === 'Agent Wallet' ? 'agent' : 'main') : undefined,
+                network: activeNetwork,
+                walletSource: walletSource || null,
+                sourceWallet: sourceWallet || (walletSource === 'Agent Wallet' ? 'agent' : (walletSource === 'Main Wallet' ? 'main' : null)),
+                hasBalance: hasBal,
+                formattedBalance: formattedBal,
+                availableLabel: isPt ? 'Saldo disponível' : 'Available balance',
+            },
+        },
+        choices: finalChoices.length > 0 ? finalChoices : null,
+    };
+}
+
 function buildInboundBridgeResponse({ amount = null, sourceNetwork = null, targetWallet = 'main', userAddress = null, externalBalances = null, agentInfo = null, activeNetwork = 'Arc Mainnet', isTestnet = false, isPt = false }) {
     const resolvedTarget = targetWallet === 'agent' && agentInfo?.address ? 'agent' : 'main';
     const walletLabel = resolvedTarget === 'agent' ? 'Agent Wallet' : 'Main Wallet';
@@ -321,17 +493,21 @@ function buildInboundBridgeResponse({ amount = null, sourceNetwork = null, targe
 
     const numAmt = Number(amount || 0);
     if (!Number.isFinite(numAmt) || numAmt <= 0) {
-        return {
-            content: isPt
-                ? `💵 ${formattedSrcBal ? `Sua carteira tem **${formattedSrcBal} USDC** na **${sourceNetwork}**.\n\n• ` : ''}Quanto de **USDC** deseja trazer de **${sourceNetwork}** para sua **${walletLabel}**?`
-                : `💵 ${formattedSrcBal ? `Your wallet has **${formattedSrcBal} USDC** on **${sourceNetwork}**.\n\n• ` : ''}How much **USDC** would you like to bring from **${sourceNetwork}** into your **${walletLabel}**?`,
-            action: null,
-            choices: [
+        return buildAmountPromptResponse({
+            mode: 'inbound_bridge',
+            tokenSymbol: 'USDC',
+            fromLabel: sourceNetwork,
+            toLabel: walletLabel,
+            balance: knownSrcBal,
+            walletSource: sourceNetwork,
+            activeNetwork,
+            fallbackChoices: [
                 { iconImg: '/tokens/usdc.svg', label: '10 USDC', value: '10', tone: 'blue' },
                 { iconImg: '/tokens/usdc.svg', label: '50 USDC', value: '50', tone: 'blue' },
                 { iconImg: '/tokens/usdc.svg', label: '100 USDC', value: '100', tone: 'blue' },
             ],
-        };
+            isPt,
+        });
     }
 
     if (knownSrcBal !== null && numAmt > knownSrcBal + 1e-12) {
@@ -444,7 +620,27 @@ function resolveAgentWalletContext(agentWalletRaw, isMainnet = true) {
     };
 }
 
-function buildPortfolioResponse({ userAddress, balances, externalBalances = null, agentInfo, activeNetwork, activeChainId, isMainnet, isPt }) {
+function buildPortfolioResponse({ userAddress, balances, externalBalances = null, agentInfo, activeNetwork, activeChainId, isMainnet, isAutonomous = false, queryText = '', isPt }) {
+    const q = String(queryText || '').toLowerCase();
+    const wantsMainExplicit = /\b(main\s*wallet|carteira\s*principal|minha\s*principal|minha\s*carteira|pessoal|personal)\b/i.test(q);
+    const wantsAgentExplicit = /\b(agent\s*wallet|carteira\s*do\s*agente|agente)\b/i.test(q);
+    const wantsBothExplicit = /\b(ambas|todas(?:\s+as\s+carteiras)?|both|all\s+wallets|main\s+and\s+agent)\b/i.test(q);
+
+    let showMain = true;
+    let showAgent = true;
+    if (isAutonomous) {
+        if (wantsBothExplicit || (wantsMainExplicit && wantsAgentExplicit)) {
+            showMain = true;
+            showAgent = true;
+        } else if (wantsMainExplicit) {
+            showMain = true;
+            showAgent = false;
+        } else {
+            showMain = false;
+            showAgent = true;
+        }
+    }
+
     const mainSummary = getFundedAssetsSummary(balances, isMainnet);
     const isTestnet = !isMainnet;
 
@@ -464,28 +660,30 @@ function buildPortfolioResponse({ userAddress, balances, externalBalances = null
         });
     };
 
-    const mainAssets = userAddress ? toVisualAssets(mainSummary.funded, true) : [];
-    const agentAssets = agentInfo.exists ? toVisualAssets(agentInfo.summary.funded, false) : [];
+    const mainAssets = userAddress && showMain ? toVisualAssets(mainSummary.funded, true) : [];
+    const agentAssets = agentInfo.exists && showAgent ? toVisualAssets(agentInfo.summary.funded, false) : [];
 
     const extNetOrder = isTestnet
         ? ['Base Sepolia', 'Arbitrum Sepolia', 'Optimism Sepolia', 'Ethereum Sepolia']
         : ['Base', 'Arbitrum One', 'Optimism', 'Ethereum', 'Polygon'];
-    const externalNetworks = extNetOrder
-        .map((net) => {
-            const rawBal = externalBalances && typeof externalBalances[net] === 'number'
-                ? Number(externalBalances[net])
-                : 0;
-            if (!Number.isFinite(rawBal) || Math.floor((rawBal + 1e-12) * 100) < 1) return null;
-            const meta = NETWORK_VISUAL_META[net] || { iconImg: '/chains/base.svg', tone: 'blue' };
-            return {
-                network: net,
-                balance: rawBal,
-                formatted: formatBalanceForDisplay(rawBal, 'USDC'),
-                iconImg: meta.iconImg,
-            };
-        })
-        .filter(Boolean)
-        .sort((a, b) => b.balance - a.balance);
+    const externalNetworks = showMain
+        ? extNetOrder
+            .map((net) => {
+                const rawBal = externalBalances && typeof externalBalances[net] === 'number'
+                    ? Number(externalBalances[net])
+                    : 0;
+                if (!Number.isFinite(rawBal) || Math.floor((rawBal + 1e-12) * 100) < 1) return null;
+                const meta = NETWORK_VISUAL_META[net] || { iconImg: '/chains/base.svg', tone: 'blue' };
+                return {
+                    network: net,
+                    balance: rawBal,
+                    formatted: formatBalanceForDisplay(rawBal, 'USDC'),
+                    iconImg: meta.iconImg,
+                };
+            })
+            .filter(Boolean)
+            .sort((a, b) => b.balance - a.balance)
+        : [];
 
     const agentStatusText = agentInfo.unlocked
         ? (isPt ? 'Ativa' : 'Active')
@@ -532,16 +730,22 @@ function buildPortfolioResponse({ userAddress, balances, externalBalances = null
         },
     ];
 
+    const portfolioTitle = (!showMain && showAgent)
+        ? (isPt ? `🤖 **Agent Wallet (${activeNetwork}):**` : `🤖 **Agent Wallet (${activeNetwork}):**`)
+        : (showMain && !showAgent)
+            ? (isPt ? `💳 **Main Wallet (${activeNetwork}):**` : `💳 **Main Wallet (${activeNetwork}):**`)
+            : (isPt ? `📊 **Saldos na ${activeNetwork}:**` : `📊 **Balances on ${activeNetwork}:**`);
+
     return {
-        content: isPt
-            ? `📊 **Saldos na ${activeNetwork}:**`
-            : `📊 **Balances on ${activeNetwork}:**`,
+        content: portfolioTitle,
         action: {
             action: 'SHOW_STATS',
             payload: {
                 network: activeNetwork,
                 chainId: activeChainId,
                 networkIcon: '/chains/arc.svg',
+                showMain,
+                showAgent,
                 mainWallet: {
                     address: userAddress,
                     assets: mainAssets,
@@ -613,12 +817,16 @@ function buildAgentFundResult({ amount, tokenSymbol, mainBalances, agentInfo, us
     const formattedTokBal = formatBalanceForDisplay(tokenBal, normToken);
 
     if (!hasAmt) {
-        return {
-            content: isPt
-                ? `💳 Sua **Main Wallet** tem **${formattedTokBal} ${normToken}** disponíveis.\n\n• Quanto de **${normToken}** você quer depositar na **Agent Wallet**?`
-                : `💳 Your **Main Wallet** has **${formattedTokBal} ${normToken}** available.\n\n• How much **${normToken}** would you like to deposit into your **Agent Wallet**?`,
-            action: null,
-        };
+        return buildAmountPromptResponse({
+            mode: 'deposit',
+            tokenSymbol: normToken,
+            fromLabel: 'Main Wallet',
+            toLabel: 'Agent Wallet',
+            balance: tokenBal,
+            walletSource: 'Main Wallet',
+            activeNetwork,
+            isPt,
+        });
     }
 
     if (parsedAmt > tokenBal + 1e-12) {
@@ -735,12 +943,19 @@ function buildAgentWithdrawResult({ amount, tokenSymbol, withdrawAll = false, ta
     const formattedAgentBal = formatBalanceForDisplay(agentBal, normToken);
 
     if (!hasAmt) {
-        return {
-            content: isPt
-                ? `💳 Sua **Agent Wallet** tem **${formattedAgentBal} ${normToken}**.\n\n• Quanto de **${normToken}** você quer retirar para a **Main Wallet**? *(ou diga "tudo")*`
-                : `💳 Your **Agent Wallet** has **${formattedAgentBal} ${normToken}**.\n\n• How much **${normToken}** would you like to withdraw to your **Main Wallet**? *(or say "all")*`,
-            action: null,
-        };
+        return buildAmountPromptResponse({
+            mode: 'withdraw',
+            tokenSymbol: normToken,
+            fromLabel: 'Agent Wallet',
+            toLabel: 'Main Wallet',
+            balance: agentBal,
+            walletSource: 'Agent Wallet',
+            activeNetwork,
+            extraChoices: agentInfo.summary.funded.length > 1
+                ? [{ emoji: '💸', label: isPt ? 'Retirar Tudo' : 'Withdraw All', value: isPt ? 'tudo' : 'all', tone: 'blue' }]
+                : [],
+            isPt,
+        });
     }
 
     if (parsedAmt > agentBal + 1e-12) {
@@ -795,12 +1010,14 @@ export async function handleAgentChat(req, res) {
         const agentInfo = resolveAgentWalletContext(agentWallet, isMainnet);
 
         const isAutonomous = Boolean(isAutonomousMode);
-        const capAmount = typeof remainingLimit === 'number' ? remainingLimit : (typeof spendingLimit === 'number' ? spendingLimit : 10);
-        const formattedCap = capAmount.toFixed(2);
-
         const lastUserMsg = messages.filter(m => m.role === 'user').pop()?.content || "";
         const prompt = lastUserMsg.trim().toLowerCase();
         const activeMessages = getActiveIntentMessages(messages);
+        const selectedSourceWallet = findSelectedSourceWallet(activeMessages);
+        const effectiveSourceWallet = (isAutonomous && isMainnet && agentInfo.unlocked) ? 'agent' : selectedSourceWallet;
+        const swapChipBalances = (effectiveSourceWallet === 'agent') ? agentInfo.balances : balances;
+        const capAmount = typeof remainingLimit === 'number' ? remainingLimit : (typeof spendingLimit === 'number' ? spendingLimit : 10);
+        const formattedCap = capAmount.toFixed(2);
         const isPt = detectPortuguese(activeMessages.length > 0 ? activeMessages : messages);
         const hasLlmEngine = Boolean(process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY);
 
@@ -833,7 +1050,7 @@ export async function handleAgentChat(req, res) {
             });
         }
 
-        const isPortfolioQuery = /\b(saldo|saldos|sadlo|balance|balances|quanto\s+(?:eu\s+)?tenho|me\s+mostre\s+(?:o\s+)?saldo|show\s+(?:my\s+)?balances?|portfolio|portifolio)\b/i.test(prompt)
+        const isPortfolioQuery = /\b(saldo|saldos|sadlo|balance|balances|quanto\s+(?:eu\s+)?tenho|me\s+mostre\s+(?:o\s+)?saldo|show\s+(?:my\s+)?balances?|portfolio|portifolio|ambas(?:\s+as\s+carteiras)?|todas(?:\s+as\s+carteiras)?|both\s+wallets|all\s+wallets|carteira\s+principal)\b/i.test(prompt)
             && !/\b(swap|troca|trocar|bridge|ponte|depositar|deposit|retirar|sacar|withdraw|abastecer|fund)\b/i.test(prompt);
         if (isPortfolioQuery) {
             const pRes = buildPortfolioResponse({
@@ -844,6 +1061,8 @@ export async function handleAgentChat(req, res) {
                 activeNetwork,
                 activeChainId,
                 isMainnet,
+                isAutonomous,
+                queryText: lastUserMsg,
                 isPt,
             });
             return res.status(200).json({
@@ -990,7 +1209,7 @@ export async function handleAgentChat(req, res) {
                 }
             } else if (prevContext.type === 'bridge') {
                 if (prevContext.destination) {
-                    const bridgeRes = buildBridgeActionResult({ amount, destination: prevContext.destination, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
+                    const bridgeRes = buildBridgeActionResult({ amount, destination: prevContext.destination, activeNetwork, isAutonomous, capAmount, formattedCap, sourceWallet: effectiveSourceWallet, isPt });
                     return res.status(200).json({
                         success: true,
                         engine: "followup_bridge",
@@ -1001,8 +1220,8 @@ export async function handleAgentChat(req, res) {
                         },
                         action: bridgeRes.action
                     });
-                } else if (!hasLlmEngine) {
-                    const netChoices = buildNetworkChoices(isTestnet);
+                } else {
+                    const netChoices = buildNetworkChoices(isTestnet, '', effectiveSourceWallet === 'agent' ? null : (externalBalances || null));
                     return res.status(200).json({
                         success: true,
                         engine: "ask_destination",
@@ -1023,7 +1242,7 @@ export async function handleAgentChat(req, res) {
                 const to = prevTokens.to && prevTokens.to !== from ? prevTokens.to : null;
 
                 if (from && to) {
-                    const swapRes = await buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
+                    const swapRes = await buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, sourceWallet: effectiveSourceWallet, isPt });
                     return res.status(200).json({
                         success: true,
                         engine: "followup_swap",
@@ -1034,7 +1253,7 @@ export async function handleAgentChat(req, res) {
                         },
                         action: swapRes.action
                     });
-                } else if (from && !to && !hasLlmEngine) {
+                } else if (from && !to) {
                     const destChoices = supportedTokens.filter(t => t !== from);
                     const formattedChoices = formatTokenList(destChoices, isPt);
                     return res.status(200).json({
@@ -1045,12 +1264,12 @@ export async function handleAgentChat(req, res) {
                             content: isPt
                                 ? `🔄 Para qual ativo deseja trocar **${amount} ${from}**?`
                                 : `🔄 Which token would you like to receive for **${amount} ${from}**?`,
-                            choices: buildTokenChoices(destChoices, balances),
+                            choices: buildTokenChoices(destChoices, swapChipBalances),
                         },
                         action: null,
-                        choices: buildTokenChoices(destChoices, balances),
+                        choices: buildTokenChoices(destChoices, swapChipBalances),
                     });
-                } else if (!from && to && !hasLlmEngine) {
+                } else if (!from && to) {
                     const srcChoices = supportedTokens.filter(t => t !== to);
                     return res.status(200).json({
                         success: true,
@@ -1060,13 +1279,13 @@ export async function handleAgentChat(req, res) {
                             content: isPt
                                 ? `🔄 Qual token quer usar para receber **${to}** (valor: **${amount}**)?`
                                 : `🔄 Which token would you like to swap to receive **${to}** (amount: **${amount}**)?`,
-                            choices: buildTokenChoices(srcChoices, balances),
+                            choices: buildTokenChoices(srcChoices, swapChipBalances),
                         },
                         action: null,
-                        choices: buildTokenChoices(srcChoices, balances),
+                        choices: buildTokenChoices(srcChoices, swapChipBalances),
                     });
-                } else if (!hasLlmEngine) {
-                    const pairChoices = buildTokenChoices(supportedTokens, balances);
+                } else {
+                    const pairChoices = buildTokenChoices(supportedTokens, swapChipBalances);
                     return res.status(200).json({
                         success: true,
                         engine: "ask_swap_pair",
@@ -1081,6 +1300,155 @@ export async function handleAgentChat(req, res) {
                         choices: pairChoices,
                     });
                 }
+            }
+        }
+
+        // 2.2. Follow-up Check: User asks for max / all ("o maximo", "max", "tudo", "all")
+        const normalizedMaxPrompt = prompt.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        const isMaxFollowUp = /^(?:(?:o\s+)?maximo|max|tudo|todo|toda|all|100%|trocar\s+tudo|swap\s+(?:tudo|all|max)|bridge\s+(?:tudo|all|max))$/.test(normalizedMaxPrompt);
+        if (isMaxFollowUp) {
+            const prevContext = findPreviousContext(activeMessages, isTestnet);
+            const floorAssetBal = (rawVal, sym) => {
+                const factor = sym === 'cirBTC' ? 100000000 : 100;
+                const floored = Math.floor((Number(rawVal || 0) + 1e-12) * factor) / factor;
+                return floored > 0 ? floored : 0;
+            };
+
+            if (prevContext.type === 'agent_withdraw') {
+                const tok = prevContext.token || null;
+                const rawBal = tok ? Number(agentInfo?.balances?.[tok] ?? 0) : 0;
+                const amt = tok ? floorAssetBal(rawBal, tok) : null;
+                const wRes = buildAgentWithdrawResult({
+                    amount: amt,
+                    tokenSymbol: tok,
+                    withdrawAll: !tok,
+                    targetWalletExplicit: true,
+                    agentInfo,
+                    mainBalances: balances,
+                    activeNetwork,
+                    isMainnet,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "followup_max_withdraw",
+                    message: { role: "assistant", content: wRes.content, action: wRes.action, choices: wRes.choices || null },
+                    action: wRes.action,
+                    choices: wRes.choices || null,
+                });
+            }
+
+            if (prevContext.type === 'agent_fund') {
+                const tok = prevContext.token || null;
+                const amt = tok ? floorAssetBal(balances?.[tok], tok) : null;
+                const fRes = buildAgentFundResult({
+                    amount: amt,
+                    tokenSymbol: tok,
+                    mainBalances: balances,
+                    agentInfo,
+                    userAddress,
+                    activeNetwork,
+                    isMainnet,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "followup_max_deposit",
+                    message: { role: "assistant", content: fRes.content, action: fRes.action, choices: fRes.choices || null },
+                    action: fRes.action,
+                    choices: fRes.choices || null,
+                });
+            }
+
+            if (prevContext.type === 'bridge') {
+                const { balance: maxUsdc, walletSource } = resolveOpSourceBalance({
+                    tokenSymbol: 'USDC',
+                    mainBalances: balances,
+                    agentInfo,
+                    isAutonomous,
+                    isMainnet,
+                });
+                const usableUsdc = floorAssetBal(maxUsdc, 'USDC');
+                if (usableUsdc <= 0) {
+                    const mainUsdc = floorAssetBal(balances.USDC, 'USDC');
+                    const extraDepositChip = walletSource === 'Agent Wallet' && mainUsdc > 0
+                        ? [{ label: 'Deposit USDC', value: isPt ? 'depositar USDC na agent wallet' : 'deposit USDC to agent wallet', emoji: '⬆️', tone: 'emerald' }]
+                        : null;
+                    return res.status(200).json({
+                        success: true,
+                        engine: "insufficient_source_max",
+                        message: {
+                            role: "assistant",
+                            content: isPt
+                                ? `⚠️ Sua **${walletSource}** está com **0.00 USDC** disponíveis para bridge.${walletSource === 'Agent Wallet' && mainUsdc > 0 ? ` *(Você tem **${formatBalanceForDisplay(mainUsdc, 'USDC')} USDC** na Main Wallet.)*` : ''}`
+                                : `⚠️ Your **${walletSource}** currently has **0.00 USDC** available to bridge.${walletSource === 'Agent Wallet' && mainUsdc > 0 ? ` *(You have **${formatBalanceForDisplay(mainUsdc, 'USDC')} USDC** in your Main Wallet.)*` : ''}`,
+                            choices: extraDepositChip,
+                        },
+                        action: null,
+                        choices: extraDepositChip,
+                    });
+                }
+                if (prevContext.destination) {
+                    const bRes = buildBridgeActionResult({ amount: usableUsdc, destination: prevContext.destination, activeNetwork, isAutonomous, capAmount, formattedCap, sourceWallet: effectiveSourceWallet, isPt });
+                    return res.status(200).json({
+                        success: true,
+                        engine: "followup_max_bridge",
+                        message: { role: "assistant", content: bRes.content, action: bRes.action },
+                        action: bRes.action,
+                    });
+                }
+                const netChoices = buildNetworkChoices(isTestnet, '', effectiveSourceWallet === 'agent' ? null : (externalBalances || null));
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_destination",
+                    message: {
+                        role: "assistant",
+                        content: isPt ? `🌉 **Bridge CCTP:** para qual rede deseja enviar **${usableUsdc} USDC**?` : `🌉 Which network do you want to **bridge ${usableUsdc} USDC** to?`,
+                        choices: netChoices,
+                    },
+                    action: effectiveSourceWallet ? { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } } : null,
+                    choices: netChoices,
+                });
+            }
+
+            const { from, to } = findPreviousSwapTokens(activeMessages, isMainnet);
+            if (from && to) {
+                const { balance: maxBal, walletSource } = resolveOpSourceBalance({
+                    tokenSymbol: from,
+                    mainBalances: balances,
+                    agentInfo,
+                    isAutonomous,
+                    isMainnet,
+                    sourceWallet: effectiveSourceWallet,
+                });
+                const usableAmt = floorAssetBal(maxBal, from);
+                if (usableAmt <= 0) {
+                    const mainTok = floorAssetBal(balances?.[from], from);
+                    const formattedZero = formatBalanceForDisplay(0, from);
+                    const depositChip = walletSource === 'Agent Wallet' && mainTok > 0
+                        ? [{ label: `Deposit ${from}`, value: isPt ? `depositar ${from} na agent wallet` : `deposit ${from} to agent wallet`, emoji: '⬆️', tone: 'emerald' }]
+                        : null;
+                    return res.status(200).json({
+                        success: true,
+                        engine: "insufficient_source_max",
+                        message: {
+                            role: "assistant",
+                            content: isPt
+                                ? `⚠️ Sua **${walletSource}** tem **${formattedZero} ${from}** para swap autônomo.${walletSource === 'Agent Wallet' && mainTok > 0 ? `\n\nVocê tem **${formatBalanceForDisplay(mainTok, from)} ${from}** na **Main Wallet** — deposite na Agent Wallet ou mude para **Copilot**.` : ''}`
+                                : `⚠️ Your **${walletSource}** holds **${formattedZero} ${from}** for autonomous swaps.${walletSource === 'Agent Wallet' && mainTok > 0 ? `\n\nYou have **${formatBalanceForDisplay(mainTok, from)} ${from}** in your **Main Wallet** — deposit to Agent Wallet or switch to **Copilot**.` : ''}`,
+                            choices: depositChip,
+                        },
+                        action: null,
+                        choices: depositChip,
+                    });
+                }
+                const sRes = await buildSwapActionResult({ amount: usableAmt, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, sourceWallet: effectiveSourceWallet, isPt });
+                return res.status(200).json({
+                    success: true,
+                    engine: "followup_max_swap",
+                    message: { role: "assistant", content: sRes.content, action: sRes.action },
+                    action: sRes.action,
+                });
             }
         }
 
@@ -1101,6 +1469,169 @@ export async function handleAgentChat(req, res) {
                     action: invFollowUp.action
                 });
             }
+            if (explicitInvoiceIntent) {
+                const invChoices = buildTokenChoices(['USDC', 'EURC']);
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_invoice_start",
+                    message: {
+                        role: "assistant",
+                        content: isPt
+                            ? `🧾 **Nova Fatura B2B (${activeNetwork}):**\nEscolha a moeda ou informe valor e cliente *(ex: "50 USDC para Acme")*:`
+                            : `🧾 **New B2B Invoice (${activeNetwork}):**\nPick a currency or enter amount & client *(e.g. "50 USDC for Acme")*:`,
+                        choices: invChoices,
+                    },
+                    action: null,
+                    choices: invChoices,
+                });
+            }
+        }
+
+        // 2.8. Handle reply to Copilot Wallet Choice prompt ("Main Wallet" / "Agent Wallet")
+        const prevAssistantMsg = [...priorIntentMessages].reverse().find(m => m.role === 'assistant') || null;
+        if (prevAssistantMsg?.action?.action === 'UI_WALLET_CHOICE' && effectiveSourceWallet) {
+            const wp = prevAssistantMsg.action.payload || {};
+            const chosenWalletBalSrc = effectiveSourceWallet === 'agent' ? agentInfo.balances : balances;
+            if (wp.mode === 'bridge') {
+                if (wp.amount && wp.destination) {
+                    const bRes = buildBridgeActionResult({
+                        amount: wp.amount,
+                        destination: wp.destination,
+                        activeNetwork,
+                        isAutonomous,
+                        capAmount,
+                        formattedCap,
+                        sourceWallet: effectiveSourceWallet,
+                        isPt,
+                    });
+                    return res.status(200).json({
+                        success: true,
+                        engine: "wallet_choice_bridge",
+                        message: { role: "assistant", content: bRes.content, action: bRes.action },
+                        action: bRes.action,
+                    });
+                }
+                if (wp.destination) {
+                    const { balance: srcUsdcBal, walletSource } = resolveOpSourceBalance({
+                        tokenSymbol: 'USDC',
+                        mainBalances: balances,
+                        agentInfo,
+                        isAutonomous,
+                        isMainnet,
+                        sourceWallet: effectiveSourceWallet,
+                    });
+                    const amtRes = buildAmountPromptResponse({
+                        mode: 'bridge',
+                        tokenSymbol: 'USDC',
+                        fromLabel: activeNetwork,
+                        toLabel: wp.destination,
+                        balance: srcUsdcBal,
+                        walletSource,
+                        activeNetwork,
+                        isPt,
+                    });
+                    return res.status(200).json({
+                        success: true,
+                        engine: "ask_bridge_amount",
+                        message: { role: "assistant", content: amtRes.content, action: amtRes.action, choices: amtRes.choices },
+                        action: amtRes.action,
+                        choices: amtRes.choices,
+                    });
+                }
+                const bridgeNetChoices = buildNetworkChoices(isTestnet, '', effectiveSourceWallet === 'agent' ? null : (externalBalances || null));
+                return res.status(200).json({
+                    success: true,
+                    engine: "guided_bridge_start",
+                    message: {
+                        role: "assistant",
+                        content: wp.amount
+                            ? (isPt ? `🌉 **Bridge CCTP:** para qual rede deseja enviar **${wp.amount} USDC**?` : `🌉 Which network do you want to **bridge ${wp.amount} USDC** to?`)
+                            : (isPt ? `🌉 **Bridge CCTP:** para qual rede deseja enviar **USDC**?` : `🌉 Which network do you want to **bridge USDC** to via CCTP?`),
+                        choices: bridgeNetChoices,
+                    },
+                    action: { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } },
+                    choices: bridgeNetChoices,
+                });
+            }
+
+            if (wp.amount && wp.from && wp.to && wp.from !== wp.to) {
+                const sRes = await buildSwapActionResult({
+                    amount: wp.amount,
+                    from: wp.from,
+                    to: wp.to,
+                    activeNetwork,
+                    isAutonomous,
+                    capAmount,
+                    formattedCap,
+                    sourceWallet: effectiveSourceWallet,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "wallet_choice_swap",
+                    message: { role: "assistant", content: sRes.content, action: sRes.action },
+                    action: sRes.action,
+                });
+            }
+            if (wp.from && wp.to && wp.from !== wp.to) {
+                const { balance: srcSwapBal, walletSource } = resolveOpSourceBalance({
+                    tokenSymbol: wp.from,
+                    mainBalances: balances,
+                    agentInfo,
+                    isAutonomous,
+                    isMainnet,
+                    sourceWallet: effectiveSourceWallet,
+                });
+                const amtRes = buildAmountPromptResponse({
+                    mode: 'swap',
+                    tokenSymbol: wp.from,
+                    fromLabel: wp.from,
+                    toLabel: wp.to,
+                    balance: srcSwapBal,
+                    walletSource,
+                    activeNetwork,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_swap_amount",
+                    message: { role: "assistant", content: amtRes.content, action: amtRes.action, choices: amtRes.choices },
+                    action: amtRes.action,
+                    choices: amtRes.choices,
+                });
+            }
+            if (wp.from) {
+                const targetChoices = buildTokenChoices(
+                    supportedTokens.filter(t => t !== wp.from),
+                    chosenWalletBalSrc,
+                    isPt ? `trocar ${wp.from} por` : `swap ${wp.from} for`
+                );
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_swap_target",
+                    message: {
+                        role: "assistant",
+                        content: isPt ? `🔄 Para qual ativo deseja trocar **${wp.from}**?` : `🔄 Which asset do you want to receive for **${wp.from}**?`,
+                        choices: targetChoices,
+                    },
+                    action: { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } },
+                    choices: targetChoices,
+                });
+            }
+            const startSwapChoices = buildTokenChoices(supportedTokens, chosenWalletBalSrc, isPt ? 'de' : 'from');
+            return res.status(200).json({
+                success: true,
+                engine: "guided_swap_start",
+                message: {
+                    role: "assistant",
+                    content: isPt
+                        ? `🔄 Qual ativo você quer **trocar** na **${effectiveSourceWallet === 'agent' ? 'Agent Wallet' : 'Main Wallet'}**?`
+                        : `🔄 Which token do you want to **swap** from your **${effectiveSourceWallet === 'agent' ? 'Agent Wallet' : 'Main Wallet'}**?`,
+                    choices: startSwapChoices,
+                },
+                action: { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } },
+                choices: startSwapChoices,
+            });
         }
 
         // 3. Follow-up & Direct Check: Bridge destination (e.g. "Polygon", "Base", "1 dol para base", "15 usdc pra arbitrum")
@@ -1114,8 +1645,25 @@ export async function handleAgentChat(req, res) {
             if (!bridgeAmount) {
                 bridgeAmount = findPreviousBridgeAmount(activeMessages);
             }
+            if (shouldAskCopilotWallet({ isAutonomous, isMainnet, opType: 'bridge', agentInfo, sourceWallet: effectiveSourceWallet })) {
+                const wc = buildCopilotWalletChoiceResponse({
+                    opType: 'bridge',
+                    amount: bridgeAmount,
+                    destination: destMatch,
+                    mainSummary: mainWalletSummary,
+                    agentInfo,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_copilot_wallet",
+                    message: { role: "assistant", content: wc.content, action: wc.action, choices: wc.choices },
+                    action: wc.action,
+                    choices: wc.choices,
+                });
+            }
             if (bridgeAmount) {
-                const bridgeRes = buildBridgeActionResult({ amount: bridgeAmount, destination: destMatch, activeNetwork, isAutonomous, capAmount, formattedCap, isPt });
+                const bridgeRes = buildBridgeActionResult({ amount: bridgeAmount, destination: destMatch, activeNetwork, isAutonomous, capAmount, formattedCap, sourceWallet: effectiveSourceWallet, isPt });
                 return res.status(200).json({
                     success: true,
                     engine: "followup_destination",
@@ -1127,16 +1675,30 @@ export async function handleAgentChat(req, res) {
                     action: bridgeRes.action
                 });
             } else {
+                const { balance: srcUsdcBal, walletSource } = resolveOpSourceBalance({
+                    tokenSymbol: 'USDC',
+                    mainBalances: balances,
+                    agentInfo,
+                    isAutonomous,
+                    isMainnet,
+                    sourceWallet: effectiveSourceWallet,
+                });
+                const amtRes = buildAmountPromptResponse({
+                    mode: 'bridge',
+                    tokenSymbol: 'USDC',
+                    fromLabel: activeNetwork,
+                    toLabel: destMatch,
+                    balance: srcUsdcBal,
+                    walletSource,
+                    activeNetwork,
+                    isPt,
+                });
                 return res.status(200).json({
                     success: true,
                     engine: "ask_bridge_amount",
-                    message: {
-                        role: "assistant",
-                        content: isPt
-                            ? `Perfeito! Quantos USDC você gostaria de enviar para a rede **${destMatch}** via CCTP?`
-                            : `Got it! How many USDC would you like to bridge to **${destMatch}** via Circle CCTP?`
-                    },
-                    action: null
+                    message: { role: "assistant", content: amtRes.content, action: amtRes.action, choices: amtRes.choices },
+                    action: amtRes.action,
+                    choices: amtRes.choices,
                 });
             }
         }
@@ -1147,6 +1709,24 @@ export async function handleAgentChat(req, res) {
         const amountInLastMsg = amountInLastMsgMatch ? parseFloat(amountInLastMsgMatch[1].replace(',', '.')) : null;
         if (pairInLastMsg) {
             const swapAmt = amountInLastMsg || findPreviousAmount(activeMessages);
+            if (shouldAskCopilotWallet({ isAutonomous, isMainnet, opType: 'swap', agentInfo, sourceWallet: effectiveSourceWallet })) {
+                const wc = buildCopilotWalletChoiceResponse({
+                    opType: 'swap',
+                    amount: swapAmt || null,
+                    from: pairInLastMsg.from,
+                    to: pairInLastMsg.to,
+                    mainSummary: mainWalletSummary,
+                    agentInfo,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_copilot_wallet",
+                    message: { role: "assistant", content: wc.content, action: wc.action, choices: wc.choices },
+                    action: wc.action,
+                    choices: wc.choices,
+                });
+            }
             if (swapAmt) {
                 const swapRes = await buildSwapActionResult({
                     amount: swapAmt,
@@ -1156,6 +1736,7 @@ export async function handleAgentChat(req, res) {
                     isAutonomous,
                     capAmount,
                     formattedCap,
+                    sourceWallet: effectiveSourceWallet,
                     isPt
                 });
                 return res.status(200).json({
@@ -1165,16 +1746,30 @@ export async function handleAgentChat(req, res) {
                     action: swapRes.action
                 });
             }
+            const { balance: srcSwapBal, walletSource } = resolveOpSourceBalance({
+                tokenSymbol: pairInLastMsg.from,
+                mainBalances: balances,
+                agentInfo,
+                isAutonomous,
+                isMainnet,
+                sourceWallet: effectiveSourceWallet,
+            });
+            const amtRes = buildAmountPromptResponse({
+                mode: 'swap',
+                tokenSymbol: pairInLastMsg.from,
+                fromLabel: pairInLastMsg.from,
+                toLabel: pairInLastMsg.to,
+                balance: srcSwapBal,
+                walletSource,
+                activeNetwork,
+                isPt,
+            });
             return res.status(200).json({
                 success: true,
                 engine: "ask_swap_amount",
-                message: {
-                    role: "assistant",
-                    content: isPt
-                        ? `Perfeito! Quantos **${pairInLastMsg.from}** você gostaria de trocar por **${pairInLastMsg.to}**?`
-                        : `Great! How many **${pairInLastMsg.from}** would you like to swap for **${pairInLastMsg.to}**?`
-                },
-                action: null
+                message: { role: "assistant", content: amtRes.content, action: amtRes.action, choices: amtRes.choices },
+                action: amtRes.action,
+                choices: amtRes.choices,
             });
         }
 
@@ -1196,10 +1791,10 @@ export async function handleAgentChat(req, res) {
                     } else if (prevTokens.to && bareToken !== prevTokens.to) {
                         resolvedFrom = bareToken;
                         resolvedTo = prevTokens.to;
-                    } else if (!hasLlmEngine) {
+                    } else {
                         const targetChoices = buildTokenChoices(
                             supportedTokens.filter(t => t !== bareToken),
-                            balances,
+                            swapChipBalances,
                             isPt ? `trocar ${bareToken} por` : `swap ${bareToken} for`
                         );
                         return res.status(200).json({
@@ -1229,6 +1824,7 @@ export async function handleAgentChat(req, res) {
                             isAutonomous,
                             capAmount,
                             formattedCap,
+                            sourceWallet: effectiveSourceWallet,
                             isPt
                         });
                         return res.status(200).json({
@@ -1238,21 +1834,35 @@ export async function handleAgentChat(req, res) {
                             action: swapRes.action
                         });
                     }
+                    const { balance: srcSwapBal, walletSource } = resolveOpSourceBalance({
+                        tokenSymbol: resolvedFrom,
+                        mainBalances: balances,
+                        agentInfo,
+                        isAutonomous,
+                        isMainnet,
+                        sourceWallet: effectiveSourceWallet,
+                    });
+                    const amtRes = buildAmountPromptResponse({
+                        mode: 'swap',
+                        tokenSymbol: resolvedFrom,
+                        fromLabel: resolvedFrom,
+                        toLabel: resolvedTo,
+                        balance: srcSwapBal,
+                        walletSource,
+                        activeNetwork,
+                        isPt,
+                    });
                     return res.status(200).json({
                         success: true,
                         engine: "ask_swap_amount",
-                        message: {
-                            role: "assistant",
-                            content: isPt
-                                ? `Perfeito! Quantos **${resolvedFrom}** você gostaria de trocar por **${resolvedTo}**?`
-                                : `Great! How many **${resolvedFrom}** would you like to swap for **${resolvedTo}**?`
-                        },
-                        action: null
+                        message: { role: "assistant", content: amtRes.content, action: amtRes.action, choices: amtRes.choices },
+                        action: amtRes.action,
+                        choices: amtRes.choices,
                     });
-                } else if (!hasLlmEngine && resolvedTo && !resolvedFrom) {
+                } else if (resolvedTo && !resolvedFrom) {
                     const srcTokenChoices = buildTokenChoices(
                         supportedTokens.filter(t => t !== resolvedTo),
-                        balances,
+                        swapChipBalances,
                         isPt ? `de` : `from`
                     );
                     return res.status(200).json({
@@ -1268,10 +1878,10 @@ export async function handleAgentChat(req, res) {
                         action: null,
                         choices: srcTokenChoices,
                     });
-                } else if (!hasLlmEngine && resolvedFrom && !resolvedTo) {
+                } else if (resolvedFrom && !resolvedTo) {
                     const dstTokenChoices = buildTokenChoices(
                         supportedTokens.filter(t => t !== resolvedFrom),
-                        balances,
+                        swapChipBalances,
                         isPt ? `para` : `to`
                     );
                     return res.status(200).json({
@@ -1289,6 +1899,167 @@ export async function handleAgentChat(req, res) {
                     });
                 }
             }
+        }
+
+        // 4.5. Guided Visual Flows (always show asset/network chips in Copilot & Autonomous before falling back to LLM)
+        if (/\b(?:depositar|dep[oó]sito|deposit|add\s*funds|adicionar\s*fundos|colocar\s+saldo|mandar\s+saldo)\b/i.test(prompt)
+            && !/\b(?:swap|troca|trocar|bridge|ponte|cctp)\b/i.test(prompt)) {
+            const tokMatch = prompt.match(/\b(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc)\b/i);
+            const tokHint = tokMatch ? normalizeTokenSymbol(tokMatch[1]) : null;
+            const fundRes = buildAgentFundResult({
+                amount: amountInLastMsg && amountInLastMsg > 0 && amountInLastMsg !== 5042 && amountInLastMsg !== 5042002 ? amountInLastMsg : null,
+                tokenSymbol: tokHint,
+                mainBalances: balances,
+                agentInfo,
+                userAddress,
+                activeNetwork,
+                isMainnet,
+                isPt,
+            });
+            return res.status(200).json({
+                success: true,
+                engine: "guided_agent_fund",
+                message: { role: "assistant", content: fundRes.content, action: fundRes.action || null, choices: fundRes.choices || null },
+                action: fundRes.action || null,
+                choices: fundRes.choices || null,
+            });
+        }
+
+        if (/\b(?:retirar|sacar|saque|withdraw|resgatar|devolver)\b/i.test(prompt)
+            && !/\b(?:swap|troca|trocar)\b/i.test(prompt)) {
+            const tokMatch = prompt.match(/\b(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc)\b/i);
+            const tokHint = tokMatch ? normalizeTokenSymbol(tokMatch[1]) : null;
+            const isAll = /\b(tudo|todos|all|total|100%|zerar|esvaziar)\b/i.test(prompt);
+            const isAgentEx = isAll || /\b(agent|agente|volta|de\s+volta|para\s+(?:a\s+)?main|from\s+agent)\b/i.test(prompt);
+            const wdRes = buildAgentWithdrawResult({
+                amount: amountInLastMsg && amountInLastMsg > 0 && amountInLastMsg !== 5042 && amountInLastMsg !== 5042002 ? amountInLastMsg : null,
+                tokenSymbol: tokHint,
+                withdrawAll: isAll,
+                targetWalletExplicit: isAgentEx,
+                agentInfo,
+                mainBalances: balances,
+                activeNetwork,
+                isMainnet,
+                isPt,
+            });
+            return res.status(200).json({
+                success: true,
+                engine: "guided_agent_withdraw",
+                message: { role: "assistant", content: wdRes.content, action: wdRes.action || null, choices: wdRes.choices || null },
+                action: wdRes.action || null,
+                choices: wdRes.choices || null,
+            });
+        }
+
+        if (/\b(?:swap|trade|troca|trocar)\b/i.test(prompt) && !isNonSwapActionMsg) {
+            const tokMatch = prompt.match(/\b(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc|btc)\b/i);
+            const mentionedTok = tokMatch ? normalizeTokenSymbol(tokMatch[1]) : null;
+            const swapAmtInPrompt = amountInLastMsg && amountInLastMsg > 0 && amountInLastMsg !== 5042 && amountInLastMsg !== 5042002 ? amountInLastMsg : null;
+            if (shouldAskCopilotWallet({ isAutonomous, isMainnet, opType: 'swap', agentInfo, sourceWallet: effectiveSourceWallet })) {
+                const wc = buildCopilotWalletChoiceResponse({
+                    opType: 'swap',
+                    amount: swapAmtInPrompt,
+                    from: mentionedTok,
+                    mainSummary: mainWalletSummary,
+                    agentInfo,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_copilot_wallet",
+                    message: { role: "assistant", content: wc.content, action: wc.action, choices: wc.choices },
+                    action: wc.action,
+                    choices: wc.choices,
+                });
+            }
+            if (mentionedTok && swapAmtInPrompt) {
+                const targetChoices = buildTokenChoices(supportedTokens.filter(t => t !== mentionedTok), swapChipBalances);
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_swap_target",
+                    message: {
+                        role: "assistant",
+                        content: isPt
+                            ? `🔄 Para qual ativo deseja trocar **${swapAmtInPrompt} ${mentionedTok}**?`
+                            : `🔄 Which token would you like to receive for **${swapAmtInPrompt} ${mentionedTok}**?`,
+                        choices: targetChoices,
+                    },
+                    action: effectiveSourceWallet ? { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } } : null,
+                    choices: targetChoices,
+                });
+            }
+            if (mentionedTok) {
+                const targetChoices = buildTokenChoices(
+                    supportedTokens.filter(t => t !== mentionedTok),
+                    swapChipBalances,
+                    isPt ? `trocar ${mentionedTok} por` : `swap ${mentionedTok} for`
+                );
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_swap_target",
+                    message: {
+                        role: "assistant",
+                        content: isPt
+                            ? `🔄 Para qual ativo deseja trocar **${mentionedTok}**?`
+                            : `🔄 Which asset do you want to receive for **${mentionedTok}**?`,
+                        choices: targetChoices,
+                    },
+                    action: effectiveSourceWallet ? { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } } : null,
+                    choices: targetChoices,
+                });
+            }
+            const startSwapChoices = buildTokenChoices(supportedTokens, swapChipBalances, isPt ? 'de' : 'from');
+            return res.status(200).json({
+                success: true,
+                engine: "guided_swap_start",
+                message: {
+                    role: "assistant",
+                    content: isPt
+                        ? `🔄 Qual ativo você quer **trocar** na **${activeNetwork}**?`
+                        : `🔄 Which token do you want to **swap** on **${activeNetwork}**?`,
+                    choices: startSwapChoices,
+                },
+                action: effectiveSourceWallet ? { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } } : null,
+                choices: startSwapChoices,
+            });
+        }
+
+        if (/\b(?:bridge|cctp|ponte)\b/i.test(prompt)) {
+            const hasBridgeAmt = amountInLastMsg && amountInLastMsg > 0 && amountInLastMsg !== 5042 && amountInLastMsg !== 5042002;
+            if (shouldAskCopilotWallet({ isAutonomous, isMainnet, opType: 'bridge', agentInfo, sourceWallet: effectiveSourceWallet })) {
+                const wc = buildCopilotWalletChoiceResponse({
+                    opType: 'bridge',
+                    amount: hasBridgeAmt ? amountInLastMsg : null,
+                    mainSummary: mainWalletSummary,
+                    agentInfo,
+                    isPt,
+                });
+                return res.status(200).json({
+                    success: true,
+                    engine: "ask_copilot_wallet",
+                    message: { role: "assistant", content: wc.content, action: wc.action, choices: wc.choices },
+                    action: wc.action,
+                    choices: wc.choices,
+                });
+            }
+            const bridgeNetChoices = buildNetworkChoices(isTestnet, '', effectiveSourceWallet === 'agent' ? null : (externalBalances || null));
+            return res.status(200).json({
+                success: true,
+                engine: "guided_bridge_start",
+                message: {
+                    role: "assistant",
+                    content: hasBridgeAmt
+                        ? (isPt
+                            ? `🌉 **Bridge CCTP:** para qual rede deseja enviar **${amountInLastMsg} USDC**?`
+                            : `🌉 Which network do you want to **bridge ${amountInLastMsg} USDC** to?`)
+                        : (isPt
+                            ? `🌉 **Bridge CCTP:** para qual rede deseja enviar **USDC**?`
+                            : `🌉 Which network do you want to **bridge USDC** to via CCTP?`),
+                    choices: bridgeNetChoices,
+                },
+                action: effectiveSourceWallet ? { action: 'UI_WALLET_CONTEXT', payload: { sourceWallet: effectiveSourceWallet } } : null,
+                choices: bridgeNetChoices,
+            });
         }
 
         // 5. TIER 1: OpenAI API (gpt-4o-mini)
@@ -1434,6 +2205,7 @@ Your goal is to help users execute swaps, cross-chain CCTP bridges (USDC only), 
 ${isAutonomous ? `
 AUTONOMOUS AGENT POLICY (ACTIVE):
 - Spending Safety Cap: ${formattedCap} USDC.
+- CRITICAL WALLET SOURCE: In Autonomous Mode on ${activeNetwork}, swaps and bridges spend strictly from the **Agent Wallet** (${agentBalText}), NEVER from Main Wallet (${balanceSummary}) unless over cap / manual. NEVER tell the user their Main Wallet balance is available for an Autonomous Swap/Bridge!
 - Actions with amount <= ${formattedCap} USDC qualify for autonomous execution within the pre-approved safety cap.
 - Actions with amount > ${formattedCap} USDC strictly require manual wallet approval.
 - Do NOT mention or display remaining Safe Cap in responses unless the user explicitly asks to see their cap/limit.` : ''}
@@ -1470,7 +2242,8 @@ CRITICAL SYSTEM RULES:
    - When the user asks to **withdraw / take out funds** WITHOUT saying which wallet -> ALWAYS clarify intelligently: ask whether they want to **withdraw from Agent Wallet back to Main Wallet** (Agent balance: ${agentBalText}) OR **bridge USDC from Main Wallet to another network**! Once they specify Agent Wallet (or "withdraw all"), clarify asset/amount if missing, then call prepare_agent_withdraw.
    - Users can also ask to create/unlock their Agent Wallet (setup_agent_wallet) or change their Safe Cap (configure_safe_cap).
 9. BALANCE VERIFICATION FOR SWAP / BRIDGE:
-   - For swap: ONLY check the balance of **fromToken** (never toToken). For bridge: check USDC (${formattedBalance} USDC).
+   - In Autonomous Mode (if unlocked on Arc Mainnet): use ONLY Agent Wallet balances (${agentBalText}) for swaps/bridges — NEVER quote Main Wallet (${balanceSummary}) as autonomous spendable funds.
+   - In Copilot Mode: use Main Wallet balances (${balanceSummary}). For swap ONLY check **fromToken** (never toToken). For bridge check USDC.
 10. Structure responses cleanly with bullet points (•), bold text (**bold**), and line breaks.
 11. TYPO PREDICTION RULE: Users frequently type fast with missing/swapped letters (e.g., "abatecer" = "abastecer"/fund, "depisitar" = "depositar", "udsc" = "USDC", "arbitrun" = "Arbitrum One", "sadlo" = "saldo"). Immediately predict and execute/clarify the intended action without guessing Swap unless the user clearly meant swap.
 12. STRICT SCOPE & HUMBLE REDIRECT RULE (CRITICAL):
@@ -1689,7 +2462,8 @@ CRITICAL SYSTEM RULES:
             };
         } else if (fnName === "get_portfolio_stats") {
             const isPt = detectPortuguese(messages);
-            return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+            const lastU = messages.filter(m => m.role === 'user').pop()?.content || '';
+            return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isAutonomous, queryText: lastU, isPt });
         } else if (fnName === "prepare_agent_fund") {
             const isPt = detectPortuguese(messages);
             return buildAgentFundResult({
@@ -1860,6 +2634,7 @@ Agent Wallet Balances: ${agentBalText}.
 ${isAutonomous ? `
 AUTONOMOUS AGENT POLICY (ACTIVE):
 - Spending Safety Cap: ${formattedCap} USDC.
+- CRITICAL WALLET SOURCE: In Autonomous Mode on ${activeNetwork}, swaps and bridges spend strictly from the **Agent Wallet** (${agentBalText}), NEVER from Main Wallet (${balanceSummary}) unless over cap / manual. NEVER tell the user their Main Wallet balance is available for an Autonomous Swap/Bridge!
 - Actions with amount <= ${formattedCap} USDC qualify for autonomous execution within the pre-approved safety cap.
 - Actions with amount > ${formattedCap} USDC strictly require manual wallet approval.
 - Do NOT mention or display remaining Safe Cap in responses unless the user explicitly asks to see their cap/limit.` : ''}
@@ -1943,7 +2718,8 @@ CRITICAL RULES:
             });
         } else if (fnName === "get_portfolio_stats") {
             const isPt = detectPortuguese(messages);
-            return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+            const lastU = messages.filter(m => m.role === 'user').pop()?.content || '';
+            return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isAutonomous, queryText: lastU, isPt });
         } else if (fnName === "prepare_agent_fund") {
             const isPt = detectPortuguese(messages);
             return buildAgentFundResult({
@@ -2001,6 +2777,7 @@ async function handleDeterministicIntent(messages, userAddress, activeNetwork, a
     const prompt = lastUserMsg.trim().toLowerCase();
     const isTestnet = activeNetwork.toLowerCase().includes('testnet');
     const isMainnet = !isTestnet;
+    const swapChipBalances = (isAutonomous && isMainnet && agentInfo?.unlocked) ? agentInfo.balances : balances;
     const supportedTokens = getSupportedTokens(isMainnet);
     const isPt = detectPortuguese(activeMessages.length > 0 ? activeMessages : messages);
     const destNetworks = isTestnet
@@ -2067,8 +2844,8 @@ async function handleDeterministicIntent(messages, userAddress, activeNetwork, a
         });
     }
 
-    if (/\b(saldo|saldos|sadlo|balance|balances|portfolio|portifolio|quanto\s+tenho)\b/i.test(prompt)) {
-        return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isPt });
+    if (/\b(saldo|saldos|sadlo|balance|balances|portfolio|portifolio|quanto\s+tenho|ambas(?:\s+as\s+carteiras)?|todas(?:\s+as\s+carteiras)?|both\s+wallets|all\s+wallets|carteira\s+principal)\b/i.test(prompt)) {
+        return buildPortfolioResponse({ userAddress, balances, externalBalances, agentInfo, activeNetwork, activeChainId, isMainnet, isAutonomous, queryText: lastUserMsg, isPt });
     }
 
     if (/\b(safe\s*cap|teto|limite\s+de\s+gasto)\b/i.test(prompt) && /\b(mudar|alterar|ajustar|configurar|set|change|update|aumentar|diminuir)\b/i.test(prompt)) {
@@ -2115,22 +2892,33 @@ async function handleDeterministicIntent(messages, userAddress, activeNetwork, a
                     ? `🔄 Para qual ativo deseja trocar seus **${amount} ${from}**?`
                     : `🔄 Which token would you like to receive for **${amount} ${from}**?`,
                 action: null,
-                choices: buildTokenChoices(destChoices, balances),
+                choices: buildTokenChoices(destChoices, swapChipBalances),
             };
         } else if (!amount && from && to && from !== to) {
-            return {
-                content: isPt
-                    ? `🔄 Quantos **${from}** deseja trocar por **${to}**?`
-                    : `🔄 How many **${from}** would you like to swap for **${to}**?`,
-                action: null
-            };
+            const { balance: srcSwapBal, walletSource } = resolveOpSourceBalance({
+                tokenSymbol: from,
+                mainBalances: balances,
+                agentInfo,
+                isAutonomous,
+                isMainnet,
+            });
+            return buildAmountPromptResponse({
+                mode: 'swap',
+                tokenSymbol: from,
+                fromLabel: from,
+                toLabel: to,
+                balance: srcSwapBal,
+                walletSource,
+                activeNetwork,
+                isPt,
+            });
         } else {
             return {
                 content: isPt
                     ? `🔄 Escolha qual ativo deseja **trocar** na **${activeNetwork}** e informe o valor:`
                     : `🔄 Choose which token to **swap** on **${activeNetwork}** and enter the amount:`,
                 action: null,
-                choices: buildTokenChoices(supportedTokens, balances),
+                choices: buildTokenChoices(supportedTokens, swapChipBalances),
             };
         }
     }
@@ -2272,6 +3060,10 @@ function findPreviousBridgeDestination(messages, isTestnet = false) {
     if (!messages || !Array.isArray(messages)) return null;
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
+        if (msg.action?.action === 'UI_AMOUNT_PROMPT' && msg.action?.payload?.mode === 'bridge' && msg.action?.payload?.toLabel) {
+            const clean = extractDestinationFromText(msg.action.payload.toLabel, isTestnet);
+            if (clean) return clean;
+        }
         if (msg.role === 'user') {
             const extracted = extractDestinationFromText(msg.content, isTestnet);
             if (extracted) return extracted;
@@ -2293,6 +3085,10 @@ function findPreviousBridgeDestination(messages, isTestnet = false) {
 function findPreviousBridgeAmount(messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
+        if (msg.action?.action === 'UI_AMOUNT_PROMPT' && msg.action?.payload?.mode === 'bridge' && msg.action?.payload?.toLabel) {
+            const clean = extractDestinationFromText(msg.action.payload.toLabel, isTestnet);
+            if (clean) return clean;
+        }
         if (msg.role === 'user') {
             const m = msg.content.match(/\b(\d+(?:[.,]\d+)?)\s*(?:usdc|dol|dolar|dólar|dolares|dollars)?\b/i);
             if (m) {
@@ -2352,6 +3148,10 @@ function findPreviousAmount(messages) {
     if (!messages || !Array.isArray(messages)) return null;
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
+        if (msg.action?.action === 'UI_AMOUNT_PROMPT' && msg.action?.payload?.mode === 'bridge' && msg.action?.payload?.toLabel) {
+            const clean = extractDestinationFromText(msg.action.payload.toLabel, isTestnet);
+            if (clean) return clean;
+        }
         if (msg.role === 'user') {
             const m = msg.content.match(/\b(\d+(?:[.,]\d+)?)\s*(?:usdc|udsc|uscd|eurc|eruc|cirbtc|cibtc|btc|usdt|dol|dolar|dólar|dolares|dollars|euro|euros)?\b/i);
             if (m) {
@@ -2370,7 +3170,14 @@ function findPreviousSwapTokens(messages, isMainnet = true) {
     let to = null;
     for (let i = messages.length - 1; i >= 0; i--) {
         const msg = messages[i];
-        if (msg.action?.action === 'UI_PREPARE_SWAP' && msg.action?.payload) {
+        if (!from && !to && msg.action?.action === 'UI_AMOUNT_PROMPT' && msg.action?.payload?.mode === 'swap') {
+            const pFrom = normalizeTokenSymbol(msg.action.payload.fromLabel);
+            const pTo = normalizeTokenSymbol(msg.action.payload.toLabel);
+            if (pFrom && pTo && !(isMainnet && (pFrom === 'USDT' || pTo === 'USDT'))) {
+                return { from: pFrom, to: pTo };
+            }
+        }
+        if (!from && !to && msg.action?.action === 'UI_PREPARE_SWAP' && msg.action?.payload) {
             const p = msg.action.payload;
             const pFrom = normalizeTokenSymbol(p.from);
             const pTo = normalizeTokenSymbol(p.to);
@@ -2381,28 +3188,40 @@ function findPreviousSwapTokens(messages, isMainnet = true) {
         if (msg.role === 'user') {
             const txt = msg.content || "";
             const pair = extractSwapPair(txt, isMainnet);
-            if (pair) {
+            if (pair && !from && !to) {
                 return pair;
             }
-            if (!from) {
-                const f = extractFromTokenPreposition(txt, isMainnet);
-                if (f) from = f;
+            if (pair && !from && to && pair.from !== to) {
+                from = pair.from;
+                break;
             }
-            if (!to) {
-                const t = extractToTokenPreposition(txt, isMainnet);
-                if (t) to = t;
+            if (pair && from && !to && pair.to !== from) {
+                to = pair.to;
+                break;
             }
-            if (!to) {
-                const bare = extractBareSingleToken(txt);
+            const hasFromPrep = extractFromTokenPreposition(txt, isMainnet);
+            const hasToPrep = extractToTokenPreposition(txt, isMainnet);
+            const hasBare = extractBareSingleToken(txt);
+            if (!pair && !hasFromPrep && !hasToPrep && !hasBare && /\b(?:swap|trade|troca|trocar)\b/i.test(txt)) {
+                break;
+            }
+            if (!from && hasFromPrep) {
+                from = hasFromPrep;
+            }
+            if (!to && hasToPrep) {
+                to = hasToPrep;
+            }
+            if (!to && hasBare) {
                 const prevAssistant = i > 0 ? messages[i - 1] : null;
-                if (bare && prevAssistant?.role === 'assistant') {
+                if (prevAssistant?.role === 'assistant') {
                     const prevTxt = prevAssistant.content || '';
                     if (/exchange for your|trocar seus|qual ativo você gostaria de trocar|por qual ativo|which asset do you want to receive for/i.test(prevTxt)) {
-                        to = bare;
+                        to = hasBare;
                     }
                 }
             }
-        } else if (msg.role === 'assistant') {
+            if (from && to && from !== to) break;
+        } else if (!from && !to && msg.role === 'assistant') {
             const cleanedAssistant = stripAssistantExamples(msg.content || '');
             const assistantPair = extractSwapPair(cleanedAssistant, isMainnet);
             if (assistantPair) {
@@ -2428,6 +3247,16 @@ function findPreviousContext(messages, isTestnet = false) {
         if (!lastToken) {
             const tm = plainTxt.match(/\b(usdc|udsc|uscd|eurc|eruc|usdt|cirbtc|cibtc)\b/i);
             if (tm) lastToken = normalizeTokenSymbol(tm[1]);
+        }
+        if (msg.action?.action === 'UI_AMOUNT_PROMPT' && msg.action?.payload) {
+            const ap = msg.action.payload;
+            if (ap.mode === 'inbound_bridge') {
+                return { type: 'inbound_bridge', sourceNetwork: ap.fromLabel || prevBridgeDest, targetWallet: ap.targetWallet || 'main' };
+            }
+            if (ap.mode === 'deposit') return { type: 'agent_fund', token: ap.tokenSymbol || lastToken };
+            if (ap.mode === 'withdraw') return { type: 'agent_withdraw', token: ap.tokenSymbol || lastToken };
+            if (ap.mode === 'bridge') return { type: 'bridge', destination: ap.toLabel || prevBridgeDest };
+            if (ap.mode === 'swap') return { type: 'swap' };
         }
         if (msg.action?.payload?.direction === 'inbound' || /\b(de qual rede|which network do you want to bring|trazer usdc de outra rede|deseja trazer de|would you like to bring from|from another network into|abastecer sua Main Wallet|abastecer sua Agent Wallet|into your Main Wallet|into your Agent Wallet)\b/i.test(plainTxt)) {
             const netFound = extractDestinationFromText(plainTxt, isTestnet) || prevBridgeDest;
@@ -2492,13 +3321,14 @@ async function resolveAssetUsdcValue(symbol, amount) {
     return { usdcValue: null, priced: false, isConverted: true };
 }
 
-async function buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, isPt }) {
+async function buildSwapActionResult({ amount, from, to, activeNetwork, isAutonomous, capAmount, formattedCap, sourceWallet = null, isPt }) {
     const numAmt = Number(amount || 0);
     const { usdcValue, priced, isConverted } = await resolveAssetUsdcValue(from, numAmt);
     const effectiveUsd = priced && usdcValue !== null ? usdcValue : null;
     const isWithinCap = Boolean(isAutonomous) && effectiveUsd !== null && effectiveUsd <= capAmount;
     const equivTag = isConverted && effectiveUsd !== null ? ` (~${effectiveUsd.toFixed(2)} USDC)` : '';
     const remainingAfter = effectiveUsd !== null ? Math.max(0, capAmount - effectiveUsd).toFixed(2) : formattedCap;
+    const resolvedWallet = sourceWallet || (isAutonomous ? 'agent' : 'main');
 
     let content = '';
     if (isWithinCap) {
@@ -2513,6 +3343,10 @@ async function buildSwapActionResult({ amount, from, to, activeNetwork, isAutono
         content = isPt
             ? `⚠️ **Teto de Segurança Excedido (${formattedCap} USDC):**\nOperações acima do limite exigem confirmação manual.`
             : `⚠️ **Safety Cap Exceeded (${formattedCap} USDC):**\nOperations above your limit require manual confirmation.`;
+    } else if (resolvedWallet === 'agent') {
+        content = isPt
+            ? `🔄 **Swap via Agent Wallet:**`
+            : `🔄 **Swap via Agent Wallet:**`;
     } else {
         content = isPt
             ? `🔄 **Swap Preparado:**`
@@ -2528,6 +3362,7 @@ async function buildSwapActionResult({ amount, from, to, activeNetwork, isAutono
                 from,
                 to,
                 network: activeNetwork,
+                sourceWallet: resolvedWallet,
                 isAutonomous: isWithinCap,
                 usdcEquivalent: effectiveUsd !== null ? Number(effectiveUsd.toFixed(2)) : null,
                 remainingCapAfter: Number(remainingAfter)
@@ -2536,10 +3371,11 @@ async function buildSwapActionResult({ amount, from, to, activeNetwork, isAutono
     };
 }
 
-function buildBridgeActionResult({ amount, destination, activeNetwork, isAutonomous, capAmount, formattedCap, isPt }) {
+function buildBridgeActionResult({ amount, destination, activeNetwork, isAutonomous, capAmount, formattedCap, sourceWallet = null, isPt }) {
     const numAmt = Number(amount || 0);
     const isWithinCap = Boolean(isAutonomous) && numAmt <= capAmount;
     const remainingAfter = Math.max(0, capAmount - numAmt).toFixed(2);
+    const resolvedWallet = sourceWallet || (isAutonomous ? 'agent' : 'main');
 
     let content = '';
     if (isWithinCap) {
@@ -2550,6 +3386,10 @@ function buildBridgeActionResult({ amount, destination, activeNetwork, isAutonom
         content = isPt
             ? `⚠️ **Teto de Segurança Excedido (${formattedCap} USDC):**\nOperações acima do limite exigem confirmação manual.`
             : `⚠️ **Safety Cap Exceeded (${formattedCap} USDC):**\nOperations above your limit require manual confirmation.`;
+    } else if (resolvedWallet === 'agent') {
+        content = isPt
+            ? `🌉 **Ponte CCTP via Agent Wallet:**`
+            : `🌉 **CCTP Bridge via Agent Wallet:**`;
     } else {
         content = isPt
             ? `🌉 **Ponte CCTP Preparada:**`
@@ -2564,6 +3404,7 @@ function buildBridgeActionResult({ amount, destination, activeNetwork, isAutonom
                 amount,
                 destination,
                 network: activeNetwork,
+                sourceWallet: resolvedWallet,
                 isAutonomous: isWithinCap,
                 remainingCapAfter: Number(remainingAfter)
             }

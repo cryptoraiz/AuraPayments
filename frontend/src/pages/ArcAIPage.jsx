@@ -637,8 +637,9 @@ export default function ArcAIPage() {
         ? Number(valRes.usdcValue.toFixed(2))
         : null;
       const isWithinCap = isAutonomousMode && debitUsdc !== null && debitUsdc <= remainingLimit;
+      const isCopilotAgentSwap = !isAutonomousMode && actionDetails.payload?.sourceWallet === 'agent';
 
-      if (isWithinCap && isMainnet) {
+      if ((isWithinCap || isCopilotAgentSwap) && isMainnet) {
         if (!unlockedAgent?.sessionToken || !unlockedAgent?.address) {
           addLog('[AGENT WALLET] Create or authorize your Circle Agent Wallet to run zero-popup swaps.');
           openAgentModal(hasAgentKey ? 'unlock' : 'create');
@@ -653,9 +654,11 @@ export default function ArcAIPage() {
         }
 
         setExecutingMsgIdx(msgIdx);
-        const capLabel = fromSymbol !== 'USDC' ? `${swapAmount} ${tIn.symbol} (~${debitUsdc.toFixed(2)} USDC)` : `${swapAmount} USDC`;
-        addLog(`[AUTONOMOUS] Policy verified: ${capLabel} <= ${remainingLimit.toFixed(2)} USDC cap.`);
-        addLog(`[AUTONOMOUS] Routing swap via Circle Agent Wallet on Uniswap V3 (${tIn.symbol} -> ${tOut.symbol})...`);
+        const capLabel = fromSymbol !== 'USDC' ? `${swapAmount} ${tIn.symbol} (~${(debitUsdc ?? 0).toFixed(2)} USDC)` : `${swapAmount} USDC`;
+        if (isWithinCap) {
+          addLog(`[AUTONOMOUS] Policy verified: ${capLabel} <= ${remainingLimit.toFixed(2)} USDC cap.`);
+        }
+        addLog(`[AGENT WALLET] Routing swap via Circle Agent Wallet on Uniswap V3 (${tIn.symbol} -> ${tOut.symbol})...`);
 
         try {
           const { txHash: hash, calculatedOut } = await executeAgentUniswapSwap({
@@ -683,11 +686,13 @@ export default function ArcAIPage() {
             provider: 'Uniswap V3 (Agent Wallet)'
           });
 
-          setSpentAmount(prev => {
-            const nextSpent = prev + debitUsdc;
-            addLog(`[POLICY] Session spend updated: ${nextSpent.toFixed(2)} / ${spendingLimit.toFixed(2)} USDC`);
-            return nextSpent;
-          });
+          if (isWithinCap && debitUsdc !== null) {
+            setSpentAmount(prev => {
+              const nextSpent = prev + debitUsdc;
+              addLog(`[POLICY] Session spend updated: ${nextSpent.toFixed(2)} / ${spendingLimit.toFixed(2)} USDC`);
+              return nextSpent;
+            });
+          }
 
           setExecutedActions(prev => new Set([...prev, msgIdx]));
 
@@ -843,11 +848,12 @@ export default function ArcAIPage() {
 
       const bridgeToken = getTokenBySymbol('USDC', chainId);
       const isWithinCap = isAutonomousMode && bridgeAmount <= remainingLimit;
+      const isCopilotAgentBridge = !isAutonomousMode && actionDetails.payload?.sourceWallet === 'agent';
 
       // ==========================================
-      // AUTONOMOUS MODE: ZERO-POPUP CCTP EXECUTION VIA AGENT WALLET
+      // AUTONOMOUS / AGENT-SELECTED EXECUTION VIA AGENT WALLET
       // ==========================================
-      if (isWithinCap) {
+      if (isWithinCap || isCopilotAgentBridge) {
         if (!unlockedAgent?.sessionToken || !unlockedAgent?.address) {
           addLog('[AGENT WALLET] Create or authorize your Circle Agent Wallet to run zero-popup bridges.');
           openAgentModal(hasAgentKey ? 'unlock' : 'create');
@@ -862,8 +868,10 @@ export default function ArcAIPage() {
         }
 
         setExecutingMsgIdx(msgIdx);
-        addLog(`[AUTONOMOUS] Policy verified: ${bridgeAmount} <= ${remainingLimit.toFixed(2)} USDC cap.`);
-        addLog(`[AUTONOMOUS] Routing CCTP bridge via Circle Agent Wallet (${arcChain?.name} -> ${matchedChain?.name || destination})...`);
+        if (isWithinCap) {
+          addLog(`[AUTONOMOUS] Policy verified: ${bridgeAmount} <= ${remainingLimit.toFixed(2)} USDC cap.`);
+        }
+        addLog(`[AGENT WALLET] Routing CCTP bridge via Circle Agent Wallet (${arcChain?.name} -> ${matchedChain?.name || destination})...`);
 
         try {
           const cctpExecutor = createCircleAgentCctpExecutor({
@@ -885,11 +893,13 @@ export default function ArcAIPage() {
 
           addLog(`[CONFIRMED] Bridge finalized via Circle CCTP! ✅`);
 
-          setSpentAmount(prev => {
-            const nextSpent = prev + bridgeAmount;
-            addLog(`[POLICY] Session spend updated: ${nextSpent.toFixed(2)} / ${spendingLimit.toFixed(2)} USDC`);
-            return nextSpent;
-          });
+          if (isWithinCap) {
+            setSpentAmount(prev => {
+              const nextSpent = prev + bridgeAmount;
+              addLog(`[POLICY] Session spend updated: ${nextSpent.toFixed(2)} / ${spendingLimit.toFixed(2)} USDC`);
+              return nextSpent;
+            });
+          }
 
           setExecutedActions(prev => new Set([...prev, msgIdx]));
 
@@ -1145,6 +1155,7 @@ export default function ArcAIPage() {
   };
 
   const suggestedPrompts = [
+    "Check my balances",
     "I want to swap",
     "I want to make a bridge",
     "I need to create an invoice"
@@ -1347,10 +1358,12 @@ export default function ArcAIPage() {
             {messages.map((msg, idx) => {
               const opAct = msg.action?.action;
               const isVisualOpCard = msg.role === 'assistant'
-                && ['UI_AGENT_FUND', 'UI_AGENT_WITHDRAW', 'UI_PREPARE_SWAP', 'UI_PREPARE_BRIDGE', 'UI_GENERATE_INVOICE'].includes(opAct)
+                && ['UI_AMOUNT_PROMPT', 'UI_AGENT_FUND', 'UI_AGENT_WITHDRAW', 'UI_PREPARE_SWAP', 'UI_PREPARE_BRIDGE', 'UI_GENERATE_INVOICE'].includes(opAct)
                 && !msg.action?.payload?.openModalOnly;
+              const isSingleStatsCard = opAct === 'SHOW_STATS'
+                && ((msg.action?.payload?.showMain === false) !== (msg.action?.payload?.showAgent === false));
               const bubbleWidthCls = opAct === 'SHOW_STATS'
-                ? 'w-full max-w-[94%] sm:max-w-[560px]'
+                ? (isSingleStatsCard ? 'w-full max-w-[94%] sm:max-w-[360px]' : 'w-full max-w-[94%] sm:max-w-[560px]')
                 : isVisualOpCard
                   ? 'w-full max-w-[94%] sm:max-w-[460px]'
                   : 'max-w-[85%]';
@@ -1383,8 +1396,10 @@ export default function ArcAIPage() {
                     const mainW = pf.mainWallet || {};
                     const agentW = pf.agentWallet || {};
                     const shortAddr = (a) => (a ? `${a.slice(0, 6)}...${a.slice(-4)}` : null);
+                    const showMainCard = pf.showMain !== false;
+                    const showAgentCard = pf.showAgent !== false;
                     const walletCards = [
-                      {
+                      ...(showMainCard ? [{
                         key: 'main',
                         title: 'Main Wallet',
                         address: mainW.address,
@@ -1395,8 +1410,8 @@ export default function ArcAIPage() {
                         cardCls: 'bg-[#080d16]/90 border-white/10',
                         rowCls: 'bg-white/[0.03] border-white/[0.06]',
                         emptyText: labels.empty || 'No funds yet',
-                      },
-                      {
+                      }] : []),
+                      ...(showAgentCard ? [{
                         key: 'agent',
                         title: 'Agent Wallet',
                         address: agentW.address,
@@ -1421,12 +1436,12 @@ export default function ArcAIPage() {
                           ? 'bg-emerald-500/[0.05] border-emerald-500/15'
                           : 'bg-white/[0.03] border-white/[0.06]',
                         emptyText: agentW.exists ? (labels.empty || 'No funds yet') : (labels.setup || 'Activate via Deposit'),
-                      },
+                      }] : []),
                     ];
 
                     return (
                       <div className={`${isNotebook ? 'mt-2 space-y-2' : 'mt-2.5 space-y-2.5'}`}>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className={`grid grid-cols-1 ${walletCards.length > 1 ? 'sm:grid-cols-2' : ''} gap-2.5`}>
                           {walletCards.map((card) => {
                             const copyKey = card.address ? `${card.key}:${card.address}` : null;
                             return (
@@ -1628,6 +1643,42 @@ export default function ArcAIPage() {
                           Circle CCTP (1:1)
                         </span>
                       );
+                    } else if (opAct === 'UI_AMOUNT_PROMPT') {
+                      const pMode = p.mode || 'swap';
+                      const tokSym = p.tokenSymbol || 'USDC';
+                      if (pMode === 'deposit' || pMode === 'withdraw') {
+                        const isDep = pMode === 'deposit';
+                        accentBorder = isDep ? 'border-emerald-500/25' : 'border-blue-500/25';
+                        arrowTone = isDep ? 'text-emerald-400' : 'text-blue-400';
+                        const mainN = { dotCls: 'bg-slate-400', label: 'Main Wallet', boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                        const agentN = { dotCls: 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.7)]', label: 'Agent Wallet', boxCls: 'bg-emerald-500/[0.07] border-emerald-500/25' };
+                        fromNode = isDep ? mainN : agentN;
+                        toNode = isDep ? agentN : mainN;
+                      } else if (pMode === 'bridge') {
+                        accentBorder = 'border-purple-500/25';
+                        arrowTone = 'text-blue-400';
+                        fromNode = { img: opChainIcon(p.fromLabel || activeNet), label: p.fromLabel || activeNet, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                        toNode = { img: opChainIcon(p.toLabel || 'Base'), label: p.toLabel || 'Base', boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      } else if (pMode === 'inbound_bridge') {
+                        accentBorder = 'border-blue-500/25';
+                        arrowTone = 'text-blue-400';
+                        fromNode = { img: opChainIcon(p.fromLabel || 'Base'), label: p.fromLabel || 'Base', boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                        toNode = p.targetWallet === 'agent'
+                          ? { dotCls: 'bg-emerald-400', label: 'Agent Wallet', boxCls: 'bg-emerald-500/[0.07] border-emerald-500/25' }
+                          : { dotCls: 'bg-slate-400', label: 'Main Wallet', boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      } else {
+                        accentBorder = 'border-cyan-500/25';
+                        arrowTone = 'text-cyan-400';
+                        const fTok = p.fromLabel || tokSym;
+                        const tTok = p.toLabel || 'EURC';
+                        fromNode = { img: opTokenIcon(fTok), label: fTok, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                        toNode = { img: opTokenIcon(tTok), label: tTok, boxCls: 'bg-white/[0.03] border-white/[0.08]' };
+                      }
+                      footerRight = (
+                        <span className="text-xs font-extrabold text-white tabular-nums whitespace-nowrap">
+                          {p.hasBalance ? `${p.formattedBalance} ${tokSym}` : tokSym}
+                        </span>
+                      );
                     }
 
                     const sym = opAct === 'UI_PREPARE_BRIDGE' ? 'USDC' : (p.tokenSymbol || p.from || 'USDC');
@@ -1654,7 +1705,15 @@ export default function ArcAIPage() {
                         </div>
 
                         <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.06]">
-                          {opAct === 'UI_PREPARE_SWAP' ? (
+                          {opAct === 'UI_AMOUNT_PROMPT' ? (
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <img src={opTokenIcon(sym)} alt={sym} className="w-4 h-4 rounded-full shrink-0" />
+                              <span className="text-[11px] font-medium text-slate-400 truncate">
+                                {p.availableLabel || 'Available'}
+                                {(p.mode === 'swap' || p.mode === 'bridge') && p.walletSource ? ` · ${p.walletSource}` : ''}
+                              </span>
+                            </div>
+                          ) : opAct === 'UI_PREPARE_SWAP' ? (
                             <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 truncate">
                               <img src={opChainIcon(activeNet)} alt={activeNet} className="w-3.5 h-3.5 rounded-full shrink-0" />
                               <span className="truncate">{activeNet}</span>
@@ -1718,7 +1777,7 @@ export default function ArcAIPage() {
                   )}
                   
                   {/* Action Execution Button */}
-                  {msg.action && msg.action.action !== 'SHOW_STATS' && (
+                  {msg.action && !['SHOW_STATS', 'UI_AMOUNT_PROMPT', 'UI_WALLET_CHOICE', 'UI_WALLET_CONTEXT'].includes(msg.action.action) && (
                     <div className={`${isVisualOpCard ? (isNotebook ? 'mt-2' : 'mt-2.5') : `${isNotebook ? 'mt-2.5 pt-2.5' : 'mt-4 pt-4'} border-t border-dark-border/50`}`}>
                       {(() => {
                         const isThisExecuting = executingMsgIdx === idx;
@@ -1793,7 +1852,8 @@ export default function ArcAIPage() {
                         const isActionAutonomous = !isInboundBridge && isAutonomousMode && (msg.action.action === 'UI_PREPARE_SWAP' || msg.action.action === 'UI_PREPARE_BRIDGE');
                         const isWithinAutonomousCap = isActionAutonomous && actionUsdValue !== null && actionUsdValue <= remainingLimit;
                         const isOverCap = isActionAutonomous && (actionUsdValue === null || actionUsdValue > remainingLimit);
-                        const usesDedicatedAgent = isWithinAutonomousCap && (msg.action.action === 'UI_PREPARE_BRIDGE' || (msg.action.action === 'UI_PREPARE_SWAP' && isMainnet));
+                        const isCopilotAgentSelected = !isAutonomousMode && msg.action.payload?.sourceWallet === 'agent';
+                        const usesDedicatedAgent = (isWithinAutonomousCap || isCopilotAgentSelected) && (msg.action.action === 'UI_PREPARE_BRIDGE' || (msg.action.action === 'UI_PREPARE_SWAP' && isMainnet));
 
                         if (!isActionExecuted && usesDedicatedAgent) {
                           if (!unlockedAgent) {
@@ -1813,7 +1873,7 @@ export default function ArcAIPage() {
                             return (
                               <div className="space-y-2">
                                 <div className={`w-full ${isNotebook ? 'py-1.5 px-3 text-[11px]' : 'py-2 px-3 text-xs'} bg-amber-500/10 border border-amber-500/30 text-amber-300 font-bold rounded-xl flex items-center justify-between gap-2`}>
-                                  <span className="truncate">Agent Balance low ({agentBal.toFixed(2)} {sourceSym})</span>
+                                  <span className="truncate">Agent Balance low ({agentBal.toFixed(sourceSym.toUpperCase() === 'CIRBTC' ? 8 : 2)} {sourceSym})</span>
                                   <button
                                     type="button"
                                     onClick={() => openAgentModal('fund')}
@@ -1897,6 +1957,11 @@ export default function ArcAIPage() {
                           buttonGradient = 'from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-[0_0_15px_rgba(16,185,129,0.4)]';
                         } else if (isWithinAutonomousCap) {
                           buttonLabel = `Execute within Safe Cap (${actionAmount} ${msg.action.payload?.from || 'USDC'}) ➔`;
+                          buttonGradient = 'from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-[0_0_15px_rgba(16,185,129,0.4)]';
+                        } else if (isCopilotAgentSelected) {
+                          buttonLabel = msg.action.action === 'UI_PREPARE_BRIDGE'
+                            ? `Bridge via Agent Wallet (${msg.action.payload?.amount} USDC) ➔`
+                            : `Swap via Agent Wallet (${msg.action.payload?.amount} ${msg.action.payload?.from || 'USDC'}) ➔`;
                           buttonGradient = 'from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-[0_0_15px_rgba(16,185,129,0.4)]';
                         } else if (msg.action.action === 'UI_PREPARE_SWAP') {
                           buttonLabel = `Confirm & Swap (${msg.action.payload?.amount} ${msg.action.payload?.from || 'USDC'}) ➔`;
